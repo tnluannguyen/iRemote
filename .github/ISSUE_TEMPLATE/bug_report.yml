@@ -51,12 +51,21 @@ body:
     id: environment
     attributes:
       label: Hardware & OS Environment
-      description: Please list Host & Client OS, GPU(s), display mode (Physical / MttVDD / HDR), or Android device model.
+      description: Please list Host & Client OS, CPU, RAM, GPU(s) + driver version, display mode (Physical / MttVDD / HDR), or Android device model.
       placeholder: |
-        - Host: Windows 11 24H2, RTX 4070 + Intel iGPU, MttVDD SDR 8-bit
-        - Client: Windows 11 / Android 15 (Device model)
+        - Host: Windows 11 24H2, i7-13700K, 32GB RAM, RTX 4070 (Driver 566.xx) + Intel iGPU, MttVDD SDR 8-bit
+        - Client: Windows 11 / Android 15 (e.g. Galaxy Tab S10+)
     validations:
       required: true
+
+  - type: textarea
+    id: stream_config
+    attributes:
+      label: Stream & Network Settings (if applicable)
+      description: Resolution, FPS, Bitrate, Codec (H.264 / HEVC / AV1), and connection type (LAN / Wi-Fi 5GHz / 4G-5G). Do not include private IPs or domains.
+      placeholder: |
+        - Stream: 2560x1600 @ 120 FPS, 50 Mbps, HEVC
+        - Network: Host on Gigabit LAN, Client on Wi-Fi 5GHz
 
   - type: textarea
     id: description

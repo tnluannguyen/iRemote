@@ -152,7 +152,7 @@ $env:IREMOTE_APK_CERT_SHA256 = "<sha256_hex>"
   - Android client: `Samsung Galaxy Tab S10+`, `Samsung Galaxy S24 Ultra`
   - Self-hosted server: ARM64 Linux VPS and ARMv7 (`armv7l`) device
 - **AI-assisted development:** Written with AI coding assistance, then tested and debugged on the hardware above. Reviews and PRs are welcome.
-- **Bugs & security:** Report bugs in **Issues** (strip IPs, domains, and tokens from logs first). For security vulnerabilities, see [SECURITY.md](SECURITY.md).
+- **Bugs & security:** Report bugs in **Issues** and include your hardware/OS specs and stream settings (strip IPs, domains, and tokens from logs first). For security vulnerabilities, see [SECURITY.md](SECURITY.md).
 - **Support:** If you find this project useful, you can sponsor development at [GitHub Sponsors](https://github.com/sponsors/tnluannguyen).
 
 ## License

@@ -152,7 +152,7 @@ $env:IREMOTE_APK_CERT_SHA256 = "<sha256_hex>"
   - Android client: `Samsung Galaxy Tab S10+`, `Samsung Galaxy S24 Ultra`
   - Self-hosted server: VPS Linux ARM64 và thiết bị ARMv7 (`armv7l`)
 - **Phát triển có hỗ trợ AI:** Mã nguồn được viết với sự hỗ trợ của AI, sau đó kiểm thử và sửa lỗi trực tiếp trên các thiết bị nêu trên. Rất hoan nghênh mọi góp ý và PR.
-- **Báo lỗi & Bảo mật:** Báo lỗi qua tab **Issues** (nhớ xóa IP, domain, token khỏi log). Với lỗ hổng bảo mật, xem [SECURITY.md](SECURITY.md).
+- **Báo lỗi & Bảo mật:** Báo lỗi qua tab **Issues**, kèm cấu hình phần cứng/OS và thông số stream cụ thể (nhớ xóa IP, domain, token khỏi log). Với lỗ hổng bảo mật, xem [SECURITY.md](SECURITY.md).
 - **Ủng hộ:** Nếu thấy dự án hữu ích, bạn có thể ủng hộ qua [GitHub Sponsors](https://github.com/sponsors/tnluannguyen).
 
 ## Giấy phép
