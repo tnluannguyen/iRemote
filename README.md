@@ -93,7 +93,7 @@ proxy_buffering off;
 
 ### 3. Build, Configure & Run
 ```bash
-git clone <YOUR_REPO_URL> iremote && cd iremote
+git clone https://github.com/tnluannguyen/iRemote.git iremote && cd iremote
 docker build -f server/deploy/Dockerfile -t iremote-id:latest .
 
 cd server/deploy
@@ -142,14 +142,14 @@ $env:IREMOTE_APK_CERT_SHA256 = "<sha256_hex>"
 
 ## Notes
 
-- **Tested Hardware:**
-  - **Host:** Windows 11 x64 (`NVIDIA GeForce RTX 3070 Ti` + `Intel UHD Graphics 770`, multi-GPU setup)
-  - **Windows Client:** Windows 10 x64 (`Intel UHD Graphics`)
-  - **Android Client:** `Samsung Galaxy Tab S10+`, `Samsung Galaxy S24 Ultra`
-  - **Self-Hosted Server:** ARM64 Linux VPS & ARMv7 (`armv7l`) low-memory host
-- **AI-Assisted Development:** Built with AI coding assistance under human architecture, security review, and real-hardware testing on the devices above. Code reviews and PRs are welcome.
-- **Bugs & Security:** Use the **Issues** tab for bugs (redact IPs, domains, and secrets from logs) and [SECURITY.md](SECURITY.md) for private security reports.
-- **Support:** Sponsorship links can be configured in `.github/FUNDING.yml`.
+- **Tested hardware:**
+  - Host: Windows 11 x64 (`NVIDIA GeForce RTX 3070 Ti` + `Intel UHD Graphics 770`)
+  - Windows client: Windows 10 x64 (`Intel UHD Graphics`)
+  - Android client: `Samsung Galaxy Tab S10+`, `Samsung Galaxy S24 Ultra`
+  - Self-hosted server: ARM64 Linux VPS and ARMv7 (`armv7l`) device
+- **AI-assisted development:** Written with AI coding assistance, then tested and debugged on the hardware above. Reviews and PRs are welcome.
+- **Bugs & security:** Report bugs in **Issues** (strip IPs, domains, and tokens from logs first). For security vulnerabilities, see [SECURITY.md](SECURITY.md).
+- **Support:** If you find this project useful, you can sponsor development at [GitHub Sponsors](https://github.com/sponsors/tnluannguyen).
 
 ## License
 

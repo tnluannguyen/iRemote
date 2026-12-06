@@ -93,7 +93,7 @@ proxy_buffering off;
 
 ### 3. Build, cấu hình & khởi chạy
 ```bash
-git clone <URL_REPO_CUA_BAN> iremote && cd iremote
+git clone https://github.com/tnluannguyen/iRemote.git iremote && cd iremote
 docker build -f server/deploy/Dockerfile -t iremote-id:latest .
 
 cd server/deploy
@@ -142,14 +142,14 @@ $env:IREMOTE_APK_CERT_SHA256 = "<sha256_hex>"
 
 ## Ghi chú
 
-- **Phần cứng đã kiểm thử thực tế:**
-  - **Host:** Windows 11 x64 (`NVIDIA GeForce RTX 3070 Ti` + `Intel UHD Graphics 770`, cấu hình đa GPU)
-  - **Windows Client:** Windows 10 x64 (`Intel UHD Graphics`)
-  - **Android Client:** `Samsung Galaxy Tab S10+`, `Samsung Galaxy S24 Ultra`
-  - **Self-Hosted Server:** VPS Linux ARM64 & thiết bị ARMv7 (`armv7l`) RAM thấp
-- **Phát triển có hỗ trợ AI:** Dự án được viết với sự hỗ trợ của công cụ AI dưới sự định hướng kiến trúc, rà soát bảo mật và kiểm thử thực tế trên các thiết bị nêu trên. Rất hoan nghênh cộng đồng kiểm tra mã nguồn và đóng góp PR.
-- **Báo lỗi & Bảo mật:** Báo lỗi thường tại tab **Issues** (nhớ xóa IP, domain, token khỏi log); báo lỗ hổng bảo mật riêng tư theo [SECURITY.md](SECURITY.md).
-- **Ủng hộ:** Có thể cấu hình liên kết ủng hộ trong `.github/FUNDING.yml`.
+- **Phần cứng đã kiểm thử:**
+  - Host: Windows 11 x64 (`NVIDIA GeForce RTX 3070 Ti` + `Intel UHD Graphics 770`)
+  - Windows client: Windows 10 x64 (`Intel UHD Graphics`)
+  - Android client: `Samsung Galaxy Tab S10+`, `Samsung Galaxy S24 Ultra`
+  - Self-hosted server: VPS Linux ARM64 và thiết bị ARMv7 (`armv7l`)
+- **Phát triển có hỗ trợ AI:** Mã nguồn được viết với sự hỗ trợ của AI, sau đó kiểm thử và sửa lỗi trực tiếp trên các thiết bị nêu trên. Rất hoan nghênh mọi góp ý và PR.
+- **Báo lỗi & Bảo mật:** Báo lỗi qua tab **Issues** (nhớ xóa IP, domain, token khỏi log). Với lỗ hổng bảo mật, xem [SECURITY.md](SECURITY.md).
+- **Ủng hộ:** Nếu thấy dự án hữu ích, bạn có thể ủng hộ qua [GitHub Sponsors](https://github.com/sponsors/tnluannguyen).
 
 ## Giấy phép
 
