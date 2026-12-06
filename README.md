@@ -13,9 +13,10 @@ Low-latency remote desktop and game streaming suite built on **Sunshine / Moonli
 - **`iRemote` (Windows & Android Client):** Zero-Copy hardware decoding (`D3D11VA` / `MediaCodec`), 8/10-bit SDR & HDR10, desktop mouse + Game Mode Raw Input, and two-way clipboard.
 - **`iremote-id` + `iroh-relay` (Self-Hosted Server):** Optional control plane (9-digit Device ID, Argon2id, 2FA TOTP, JWT) and fail-closed QUIC/HTTPS relay.
 
-| `iRemote` Client (Light) | `iShine` Host (Dark) |
+| `iRemote` Client (Light Home / Dark Settings) | `iShine` Host (Dark Home / Light Settings) |
 | :---: | :---: |
 | ![iRemote Client (Light)](docs/screenshots/iremote-client-light.png) | ![iShine Host (Dark)](docs/screenshots/ishine-host-dark.png) |
+| ![iRemote Settings (Dark)](docs/screenshots/iremote-settings-dark.png) | ![iShine Settings (Light)](docs/screenshots/ishine-settings-light.png) |
 
 ## Features
 
