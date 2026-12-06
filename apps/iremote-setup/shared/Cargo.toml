@@ -1,0 +1,7 @@
+[package]
+name = "iremote-setup-shared"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flate2 = "1"

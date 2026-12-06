@@ -1,0 +1,56 @@
+iRemote & iShine — Third-Party Open-Source Software Notices
+===========================================================
+
+iRemote (Client) and iShine (Host) include or interact with the following
+open-source software components. All respective copyrights and licenses remain
+the property of their original authors.
+
+1. Sunshine (bundled as `engine\ishine-host.exe`)
+   - Project: LizardByte / Sunshine
+   - Source: https://github.com/LizardByte/Sunshine
+   - License: GNU General Public License v3.0 (GPL-3.0-only)
+   - Notice: `ishine-host.exe` is an unmodified binary distribution of Sunshine
+     renamed to avoid process/service name conflicts with standalone Sunshine
+     installations. Source code and license terms are available from the
+     upstream Sunshine repository under GPLv3.
+
+2. moonlight-common-c
+   - Project: Moonlight Game Streaming Project
+   - Source: https://github.com/moonlight-stream/moonlight-common-c
+   - License: GNU General Public License v3.0 (GPL-3.0-only)
+
+3. SDL3 (Simple DirectMedia Layer)
+   - Source: https://github.com/libsdl-org/SDL
+   - License: zlib License
+
+4. FFmpeg (avcodec, avutil, swscale)
+   - Source: https://ffmpeg.org/
+   - License: GNU Lesser General Public License v2.1+ / GPL (per build flags)
+
+5. dav1d (AV1 decoder)
+   - Source: https://code.videolan.org/videolan/dav1d
+   - License: BSD 2-Clause License
+
+6. Opus Audio Codec
+   - Source: https://opus-codec.org/
+   - License: BSD 3-Clause License
+
+7. OpenSSL
+   - Source: https://www.openssl.org/
+   - License: Apache License 2.0
+
+8. iroh & iroh-relay
+   - Source: https://github.com/n0-computer/iroh
+   - License: MIT OR Apache-2.0
+
+9. Tauri Framework
+   - Source: https://github.com/tauri-apps/tauri
+   - License: MIT OR Apache-2.0
+
+10. VirtualDisplayDriver (MttVDD)
+    - Source: https://github.com/itsmikethetech/Virtual-Display-Driver
+    - License: MIT License
+
+11. ViGEmBus Driver
+    - Source: https://github.com/nefarius/ViGEmBus
+    - License: BSD 3-Clause License (see `vigembus\LICENSE`)

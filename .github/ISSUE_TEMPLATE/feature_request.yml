@@ -1,0 +1,39 @@
+name: Feature Request
+description: Suggest an improvement, new capability, or platform enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Target Component
+      options:
+        - "iShine (Windows Host)"
+        - "iRemote (Windows Client)"
+        - "iRemote (Android Client)"
+        - "iremote-id / iroh-relay (Server)"
+        - "Cross-Platform / Architecture"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe the workflow or limitation this feature would solve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should it work from a user or operator perspective?
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered (Optional)
+      description: Any workarounds or alternative designs you considered.

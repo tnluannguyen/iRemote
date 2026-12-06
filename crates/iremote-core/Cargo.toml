@@ -1,0 +1,21 @@
+[package]
+name = "iremote-core"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "iremote-core"
+path = "src/main.rs"
+
+[build-dependencies]
+cc = "1.1"
+
+[dependencies]
+anyhow = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }

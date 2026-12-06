@@ -1,0 +1,83 @@
+# ==============================================================================
+# iRemote — Self-Hosted Control Plane (iremote-id) & Relay (iroh-relay) Stack
+#
+# Quick start:
+#   1. Copy `.env.example` to `.env` and fill in your secrets and domains.
+#   2. Copy `relay.toml.template` to `relay.toml` and update `hostname` + TLS cert paths.
+#   3. Build iremote-id from repo root:
+#        docker build -f server/deploy/Dockerfile -t iremote-id:latest .
+#   4. Create data directory with non-root ownership (65532:65532):
+#        mkdir -p ./data && sudo chown 65532:65532 ./data
+#   5. Create your first user account:
+#        docker run --rm --user 65532:65532 -v ./data:/data iremote-id:latest \
+#          create-user --username admin --password '<STRONG_PASS_MIN_10_CHARS>' --enable-totp
+#   6. Start the stack:
+#        docker compose up -d
+# ==============================================================================
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+services:
+  iremote-id:
+    image: iremote-id:latest
+    container_name: iremote-id
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 384m
+    cpus: 1.0
+    environment:
+      RUST_LOG: "${RUST_LOG:-iremote_id=info}"
+      IREMOTE_DB_PATH: "${IREMOTE_DB_PATH:-/data/iremote.db}"
+      IREMOTE_BIND: "${IREMOTE_BIND:-0.0.0.0:8080}"
+      IREMOTE_JWT_SECRET: "${IREMOTE_JWT_SECRET:?Set IREMOTE_JWT_SECRET (>=32 random chars) in .env}"
+      IREMOTE_RELAY_WEBHOOK_TOKEN: "${IREMOTE_RELAY_WEBHOOK_TOKEN:?Set IREMOTE_RELAY_WEBHOOK_TOKEN (>=24 random chars) in .env}"
+      IREMOTE_RELAY_URL: "${IREMOTE_RELAY_URL:?Set IREMOTE_RELAY_URL (e.g. https://relay.example.com) in .env}"
+    volumes:
+      - ${IREMOTE_DATA_DIR:-./data}:/data
+    networks:
+      - iremote-net
+    logging: *default-logging
+
+  iremote-relay:
+    image: n0computer/iroh-relay:latest
+    container_name: iremote-relay
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    cpus: 1.0
+    environment:
+      IROH_RELAY_HTTP_BEARER_TOKEN: "${IREMOTE_RELAY_WEBHOOK_TOKEN:?Set IREMOTE_RELAY_WEBHOOK_TOKEN in .env}"
+    command: ["--config-path", "/etc/iroh-relay/config.toml"]
+    ports:
+      # Only publish UDP 7842 for QUIC Address Discovery (P2P hole-punching).
+      # Expose HTTPS (3443) and iremote-id HTTP (8080) through your reverse proxy.
+      - "7842:7842/udp"
+    volumes:
+      - ${IREMOTE_RELAY_CONFIG:-./relay.toml}:/etc/iroh-relay/config.toml:ro
+      - ${IREMOTE_CERTS_DIR:-./certs}:/certs:ro
+    networks:
+      - iremote-net
+    depends_on:
+      - iremote-id
+    logging: *default-logging
+
+networks:
+  iremote-net:
+    driver: bridge

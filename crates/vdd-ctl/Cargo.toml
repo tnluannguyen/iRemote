@@ -1,0 +1,12 @@
+[package]
+name = "vdd-ctl"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "vdd-ctl"
+path = "src/main.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

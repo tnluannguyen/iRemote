@@ -1,0 +1,7 @@
+[package]
+name = "irpk-packer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+iremote-setup-shared = { path = "../shared" }

@@ -1,0 +1,95 @@
+name: Bug Report
+description: Report a bug, crash, connection problem, or unexpected behavior
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **iRemote & iShine**!
+        Please fill in the fields below so we can reproduce and fix the issue faster.
+
+        > **Security reminder:** Do **NOT** paste passwords, tokens, TOTP secrets, private server URLs, or personal public IPs in logs or screenshots. For security vulnerabilities, use the **Security** tab (Private Vulnerability Reporting) instead of public Issues.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - "iShine (Windows Host)"
+        - "iRemote (Windows Client)"
+        - "iRemote (Android Client)"
+        - "iremote-id / iroh-relay (Self-Hosted Server)"
+        - "Installer / Build Script"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: App / Server Version
+      description: Exact version shown in the app or build commit hash
+      placeholder: "e.g. iShine v0.0.7 / iRemote v0.0.7 / Android v0.0.6"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: route
+    attributes:
+      label: Network Route
+      description: Which transport path was active when the issue occurred?
+      options:
+        - "Standalone LAN (Direct)"
+        - "Mesh VPN (NetBird / Tailscale / ZeroTier / WireGuard)"
+        - "Self-Hosted Relay — Direct QUIC P2P"
+        - "Self-Hosted Relay — Relayed (HTTPS/WS)"
+        - "Not network-related / N/A"
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware & OS Environment
+      description: Please list Host & Client OS, GPU(s), display mode (Physical / MttVDD / HDR), or Android device model.
+      placeholder: |
+        - Host: Windows 11 24H2, RTX 4070 + Intel iGPU, MttVDD SDR 8-bit
+        - Client: Windows 11 / Android 15 (Device model)
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open iShine / iRemote and configure ...
+        2. Connect to host ...
+        3. Observe error / crash ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Error Codes (Redacted)
+      description: Paste any error code (e.g. E-SEC1, HTTP 401/503) or relevant log lines with IPs/secrets removed.
+      render: text
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: I have redacted any private IPs, domains, tokens, and passwords from my report.
+          required: true
+        - label: I have checked existing issues to avoid duplicates.
+          required: true

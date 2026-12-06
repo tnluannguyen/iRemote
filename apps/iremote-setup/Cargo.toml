@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "shared",
+    "host-setup",
+    "client-setup",
+    "packer",
+]
+
+[workspace.package]
+version = "0.0.7"
+edition = "2021"

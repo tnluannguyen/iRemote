@@ -1,0 +1,10 @@
+[package]
+name = "ishine-setup"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+iremote-setup-shared = { path = "../shared" }
+
+[build-dependencies]
+tauri-winres = "0.3"

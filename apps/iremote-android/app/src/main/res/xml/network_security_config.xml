@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Strictly HTTPS + system CA store only (rejects user-installed MITM proxy CAs);
+         native Rust layer handles LAN/loopback GameStream ports directly with pinned WebPKI roots -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -1,0 +1,35 @@
+# ==============================================================================
+# iRemote — Self-Hosted iroh-relay Configuration (Behind HTTPS Reverse Proxy)
+# Copy to ./relay.toml next to docker-compose.yml and configure:
+#   1) Env var IROH_RELAY_HTTP_BEARER_TOKEN (must match IREMOTE_RELAY_WEBHOOK_TOKEN)
+#   2) hostname -> your public relay domain (e.g. relay.example.com)
+#   3) manual_cert_path / manual_key_path -> TLS certificate mounted under /certs
+# ==============================================================================
+
+enable_relay = true
+
+# Internal plain HTTP listener (optional fallback; reverse proxy normally forwards to :3443)
+http_bind_addr = "0.0.0.0:3340"
+
+# Enable QUIC Address Discovery on UDP 7842 for direct P2P hole-punching
+enable_quic_addr_discovery = true
+
+# Keep metrics disabled or loopback-only
+enable_metrics = false
+
+key_cache_capacity = 1024
+
+# Fail-Closed Access Control: every connecting EndpointId is verified against iremote-id.
+# The bearer token is injected securely via env var `IROH_RELAY_HTTP_BEARER_TOKEN`.
+[access.http]
+url = "http://iremote-id:8080/internal/verify-relay"
+
+[tls]
+# Internal HTTPS listener (reverse proxy forwards https://iremote-relay:3443)
+https_bind_addr = "0.0.0.0:3443"
+# QUIC Address Discovery listener on UDP 7842 (uses the TLS certificate mounted at /certs)
+quic_bind_addr = "[::]:7842"
+hostname = "relay.example.com"
+cert_mode = "Reloading"
+manual_cert_path = "/certs/live/relay.example.com/fullchain.pem"
+manual_key_path = "/certs/live/relay.example.com/privkey.pem"

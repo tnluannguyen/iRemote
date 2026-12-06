@@ -1,0 +1,60 @@
+# Build outputs & caches
+target/
+**/target/
+build/
+**/build/
+dist/
+**/dist/
+apps/iremote-desktop/dist-client/
+apps/iremote-desktop/dist-host/
+apps/iremote-desktop/src-tauri/gen/
+apps/iremote-desktop/src-host-tauri/gen/
+node_modules/
+**/node_modules/
+.gradle/
+**/.gradle/
+.cxx/
+**/.cxx/
+__pycache__/
+.pytest_cache/
+apps/iremote-android/app/src/main/jniLibs/
+
+# Local secrets, signing keys & environment files
+*.jks
+*.keystore
+apps/iremote-android/keystore.properties
+apps/iremote-android/local.properties
+.env
+*.env
+!*.env.example
+!.env.example
+stack.env
+*.key
+*.pem
+*.crt
+*.p12
+
+# Server runtime & local deployment overrides
+server/deploy/relay.toml
+server/deploy/data/
+server/deploy/certs/
+
+# Third-party binary bundles in vendor/ (keep vendor/moonlight-common-c source tracked)
+vendor/sunshine/
+vendor/media-core/
+vendor/media-core-dev/
+vendor/webview2/
+vendor/vigembus/
+vendor/vdd/
+
+# Backups, logs & OS/IDE files
+backup/
+*.log
+*.tmp
+*.bak
+*.zip
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.iml
