@@ -13,6 +13,10 @@ Hệ thống điều khiển máy tính từ xa và stream game độ trễ th�
 - **`iRemote` (Windows & Android Client):** Giải mã phần cứng Zero-Copy (`D3D11VA` / `MediaCodec`), SDR 8/10-bit & HDR10, chuột desktop + Game Mode Raw Input và đồng bộ Clipboard 2 chiều.
 - **`iremote-id` + `iroh-relay` (Self-Hosted Server):** Máy chủ định danh & xác thực tùy chọn (Device ID 9 số, Argon2id, 2FA TOTP, JWT) đi kèm relay QUIC/HTTPS cơ chế **Fail-Closed**.
 
+| `iRemote` Client (Light) | `iShine` Host (Dark) |
+| :---: | :---: |
+| ![iRemote Client (Light)](docs/screenshots/iremote-client-light.png) | ![iShine Host (Dark)](docs/screenshots/ishine-host-dark.png) |
+
 ## Tính năng chính
 
 - **Chế độ Standalone LAN / Mesh (không cần server):** Chạy trực tiếp trong mạng LAN hoặc Mesh VPN (NetBird, Tailscale, ZeroTier, WireGuard) qua `47995/TCP` + `47996/UDP` khi tắt Relay.
