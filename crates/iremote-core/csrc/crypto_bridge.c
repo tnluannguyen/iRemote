@@ -431,7 +431,7 @@ int ir_https_get_mtls(const char *host, uint16_t port, const char *path_and_quer
     ssl_connected = true;
 
 #ifndef IREMOTE_CORE_VERSION
-#define IREMOTE_CORE_VERSION "0.0.7"
+#define IREMOTE_CORE_VERSION "0.0.8"
 #endif
     bool is_ipv6 = (strchr(host, ':') != NULL);
     size_t req_cap = strlen(host) + strlen(path_and_query) + 140;

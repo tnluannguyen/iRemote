@@ -813,19 +813,19 @@ mod win {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct PathSourceInfo {
-        adapter_id: Luid,
-        id: u32,
-        mode_info_idx: u32,
-        status_flags: u32,
+    pub(crate) struct PathSourceInfo {
+        pub(crate) adapter_id: Luid,
+        pub(crate) id: u32,
+        pub(crate) mode_info_idx: u32,
+        pub(crate) status_flags: u32,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct PathTargetInfo {
-        adapter_id: Luid,
-        id: u32,
-        mode_info_idx: u32,
+    pub(crate) struct PathTargetInfo {
+        pub(crate) adapter_id: Luid,
+        pub(crate) id: u32,
+        pub(crate) mode_info_idx: u32,
         output_technology: u32,
         rotation: u32,
         scaling: u32,
@@ -837,10 +837,10 @@ mod win {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct DisplayConfigPathInfo {
-        source_info: PathSourceInfo,
-        target_info: PathTargetInfo,
-        flags: u32,
+    pub(crate) struct DisplayConfigPathInfo {
+        pub(crate) source_info: PathSourceInfo,
+        pub(crate) target_info: PathTargetInfo,
+        pub(crate) flags: u32,
     }
 
     // DISPLAYCONFIG_MODE_INFO is 64 bytes on x64 Windows (infoType + id + adapterId + 48-byte union)
@@ -1194,9 +1194,15 @@ mod win {
     }
 
     #[derive(Serialize, Deserialize)]
-    struct AudioFallbackState {
-        device_id: String,
-        friendly_name: String,
+    pub(crate) struct AudioFallbackState {
+        #[serde(default)]
+        pub(crate) device_id: String,
+        #[serde(default)]
+        pub(crate) friendly_name: String,
+        #[serde(default)]
+        pub(crate) prev_default_id: Option<String>,
+        #[serde(default)]
+        pub(crate) prev_default_name: Option<String>,
     }
 
     unsafe fn com_release(obj: *mut c_void) {
@@ -1394,10 +1400,150 @@ mod win {
         vis_hr
     }
 
+    unsafe fn set_default_audio_endpoint(device_id: &str) -> i32 {
+        let mut pc: *mut c_void = null_mut();
+        let mut is_vista = false;
+        let mut hr = CoCreateInstance(
+            &CLSID_POLICY_CONFIG_CLIENT,
+            null_mut(),
+            CLSCTX_ALL,
+            &IID_IPOLICY_CONFIG,
+            &mut pc,
+        );
+        if hr < 0 || pc.is_null() {
+            is_vista = true;
+            hr = CoCreateInstance(
+                &CLSID_POLICY_CONFIG_CLIENT,
+                null_mut(),
+                CLSCTX_ALL,
+                &IID_IPOLICY_CONFIG_VISTA,
+                &mut pc,
+            );
+        }
+        if hr < 0 || pc.is_null() {
+            return hr;
+        }
+        let def_slot = if is_vista { 12 } else { 13 };
+        let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+        let vtbl = *(pc as *const *const *const c_void);
+        let set_def: extern "system" fn(*mut c_void, *const u16, u32) -> i32 =
+            std::mem::transmute(*vtbl.add(def_slot));
+        let hr1 = set_def(pc, wide.as_ptr(), E_CONSOLE);
+        let _ = set_def(pc, wide.as_ptr(), E_MULTIMEDIA);
+        let _ = set_def(pc, wide.as_ptr(), E_COMMUNICATIONS);
+        com_release(pc);
+        hr1
+    }
+
+    unsafe fn read_mmdevice_id_and_name(dev: *mut c_void) -> (String, String) {
+        let dvtbl = *(dev as *const *const *const c_void);
+        let open_store: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*dvtbl.add(4));
+        let get_id: extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
+            std::mem::transmute(*dvtbl.add(5));
+
+        let mut id_ptr: *mut u16 = null_mut();
+        let id_str = if get_id(dev, &mut id_ptr) >= 0 && !id_ptr.is_null() {
+            let s = wide_ptr_to_string(id_ptr);
+            CoTaskMemFree(id_ptr as *mut c_void);
+            s
+        } else {
+            String::new()
+        };
+
+        let mut friendly = String::new();
+        let mut store: *mut c_void = null_mut();
+        if open_store(dev, STGM_READ, &mut store) >= 0 && !store.is_null() {
+            let svtbl = *(store as *const *const *const c_void);
+            let get_val: extern "system" fn(
+                *mut c_void,
+                *const PropertyKey,
+                *mut PropVariant,
+            ) -> i32 = std::mem::transmute(*svtbl.add(5));
+            let mut pv = PropVariant {
+                vt: 0,
+                r1: 0,
+                r2: 0,
+                r3: 0,
+                data: [null_mut(), null_mut()],
+            };
+            if get_val(store, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv) >= 0 {
+                if pv.vt == VT_LPWSTR {
+                    friendly = wide_ptr_to_string(pv.data[0] as *const u16);
+                }
+                let _ = PropVariantClear(&mut pv);
+            }
+            com_release(store);
+        }
+        (id_str, friendly)
+    }
+
+    unsafe fn get_default_render_endpoint(enumerator: *mut c_void) -> Option<(String, String)> {
+        let vtbl = *(enumerator as *const *const *const c_void);
+        let get_def_fn: extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*vtbl.add(4));
+        let mut def_dev: *mut c_void = null_mut();
+        if get_def_fn(enumerator, E_RENDER, E_CONSOLE, &mut def_dev) < 0 || def_dev.is_null() {
+            return None;
+        }
+        let pair = read_mmdevice_id_and_name(def_dev);
+        com_release(def_dev);
+        if pair.0.is_empty() {
+            None
+        } else {
+            Some(pair)
+        }
+    }
+
+    unsafe fn is_render_endpoint_active(enumerator: *mut c_void, device_id: &str) -> bool {
+        let vtbl = *(enumerator as *const *const *const c_void);
+        let get_dev_fn: extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*vtbl.add(5));
+        let wide_id: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut dev: *mut c_void = null_mut();
+        if get_dev_fn(enumerator, wide_id.as_ptr(), &mut dev) < 0 || dev.is_null() {
+            return false;
+        }
+        let dvtbl = *(dev as *const *const *const c_void);
+        let get_state: extern "system" fn(*mut c_void, *mut u32) -> i32 =
+            std::mem::transmute(*dvtbl.add(6));
+        let mut state = 0u32;
+        let ok = get_state(dev, &mut state) >= 0 && state == DEVICE_STATE_ACTIVE;
+        com_release(dev);
+        ok
+    }
+
+    fn capture_current_default_render_endpoint() -> Option<(String, String)> {
+        unsafe {
+            let co_hr = CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
+            let did_init = co_hr >= 0;
+            let mut enumerator: *mut c_void = null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_MM_DEVICE_ENUMERATOR,
+                null_mut(),
+                CLSCTX_ALL,
+                &IID_IMM_DEVICE_ENUMERATOR,
+                &mut enumerator,
+            );
+            let res = if hr >= 0 && !enumerator.is_null() {
+                let r = get_default_render_endpoint(enumerator);
+                com_release(enumerator);
+                r
+            } else {
+                None
+            };
+            if did_init {
+                CoUninitialize();
+            }
+            res
+        }
+    }
+
     /// After blanking physical displays (e.g. HDMI/DP monitors that carried the only active audio endpoint),
     /// check if Windows still has any active render audio endpoint. If none remain, automatically enable
-    /// a disabled virtual speaker endpoint (such as Steam Streaming Speakers) and record it for restore on disconnect.
-    fn ensure_stream_audio_fallback() {
+    /// a disabled virtual speaker endpoint (such as Steam Streaming Speakers) and record it (along with
+    /// the pre-stream Default Render endpoint) for restore on disconnect.
+    fn ensure_stream_audio_fallback(prev_default: Option<(String, String)>) {
         unsafe {
             let co_hr = CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
             let did_init = co_hr >= 0;
@@ -1429,10 +1575,37 @@ mod win {
                 std::thread::sleep(Duration::from_millis(450));
                 (active_cnt, has_def) = count_active_render_endpoints(enumerator);
             }
+            let (prev_default_id, prev_default_name) = match prev_default {
+                Some((id, name)) => (Some(id), Some(name)),
+                None => (None, None),
+            };
             if active_cnt > 0 && has_def {
-                vdd_log(&format!(
-                    "audio_fallback: active render endpoint present (count={active_cnt}) -> untouched"
-                ));
+                let cur_def_id = get_default_render_endpoint(enumerator).map(|(id, _)| id);
+                if let Some(ref pid) = prev_default_id {
+                    if cur_def_id.as_deref() != Some(pid.as_str()) {
+                        let st = AudioFallbackState {
+                            device_id: String::new(),
+                            friendly_name: String::new(),
+                            prev_default_id: Some(pid.clone()),
+                            prev_default_name: prev_default_name.clone(),
+                        };
+                        if let Ok(json) = serde_json::to_string_pretty(&st) {
+                            let _ = std::fs::write(audio_fallback_state_path(), json);
+                        }
+                        vdd_log(&format!(
+                            "audio_fallback: active render endpoint present (count={active_cnt}) but pre-stream default '{}' shifted -> saved for restore",
+                            prev_default_name.as_deref().unwrap_or(pid)
+                        ));
+                    } else {
+                        vdd_log(&format!(
+                            "audio_fallback: active render endpoint present (count={active_cnt}) -> untouched"
+                        ));
+                    }
+                } else {
+                    vdd_log(&format!(
+                        "audio_fallback: active render endpoint present (count={active_cnt}) -> untouched"
+                    ));
+                }
                 com_release(enumerator);
                 if did_init {
                     CoUninitialize();
@@ -1446,6 +1619,8 @@ mod win {
                     let st = AudioFallbackState {
                         device_id: dev_id.clone(),
                         friendly_name: friendly.clone(),
+                        prev_default_id,
+                        prev_default_name,
                     };
                     if let Ok(json) = serde_json::to_string_pretty(&st) {
                         let _ = std::fs::write(audio_fallback_state_path(), json);
@@ -1489,19 +1664,129 @@ mod win {
             let _ = std::fs::remove_file(&state_path);
             return;
         };
+        let _ = std::fs::remove_file(&state_path);
+
+        let mut needs_async_audio_restore = false;
         unsafe {
             let co_hr = CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
             let did_init = co_hr >= 0;
-            let hr = set_audio_endpoint_visibility(&st.device_id, false, false);
-            vdd_log(&format!(
-                "audio_fallback: restored virtual endpoint '{}' to disabled hr=0x{:08X}",
-                st.friendly_name, hr as u32
-            ));
+            if !st.device_id.is_empty() {
+                let hr = set_audio_endpoint_visibility(&st.device_id, false, false);
+                vdd_log(&format!(
+                    "audio_fallback: restored virtual endpoint '{}' to disabled hr=0x{:08X}",
+                    st.friendly_name, hr as u32
+                ));
+            }
+            if let Some(ref prev_id) = st.prev_default_id {
+                if !prev_id.is_empty() && prev_id != &st.device_id {
+                    let mut enumerator: *mut c_void = null_mut();
+                    let hr = CoCreateInstance(
+                        &CLSID_MM_DEVICE_ENUMERATOR,
+                        null_mut(),
+                        CLSCTX_ALL,
+                        &IID_IMM_DEVICE_ENUMERATOR,
+                        &mut enumerator,
+                    );
+                    if hr >= 0 && !enumerator.is_null() {
+                        if is_render_endpoint_active(enumerator, prev_id) {
+                            let cur_id = get_default_render_endpoint(enumerator).map(|(id, _)| id);
+                            if cur_id.as_deref() != Some(prev_id.as_str()) {
+                                let dhr = set_default_audio_endpoint(prev_id);
+                                vdd_log(&format!(
+                                    "audio_fallback: restored prev default '{}' immediately hr=0x{:08X}",
+                                    st.prev_default_name.as_deref().unwrap_or(prev_id),
+                                    dhr as u32
+                                ));
+                            }
+                        } else {
+                            // E-HOST-02: HDMI soundbars/AVRs can take 5-10s to finish audio handshake
+                            // after physical displays wake -> defer restore to a bounded non-blocking helper.
+                            needs_async_audio_restore = true;
+                        }
+                        com_release(enumerator);
+                    }
+                }
+            }
             if did_init {
                 CoUninitialize();
             }
         }
-        let _ = std::fs::remove_file(&state_path);
+
+        if needs_async_audio_restore {
+            if let Some(prev_id) = st.prev_default_id {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = silent_cmd(&exe.to_string_lossy())
+                        .args(["restore-audio", &prev_id])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                    vdd_log(&format!(
+                        "audio_fallback: scheduled non-blocking HDMI handshake restore (<=12s) for '{}'",
+                        st.prev_default_name.as_deref().unwrap_or(&prev_id)
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Bounded (<=12s) background helper spawned by `restore_stream_audio_fallback()` when the user's
+    /// pre-stream HDMI/DP audio endpoint (e.g. Soundbar) needs several seconds to complete handshake
+    /// after physical displays wake. Aborts immediately if a new stream starts.
+    pub fn cmd_restore_audio(target_dev_id: &str) -> i32 {
+        if target_dev_id.is_empty() {
+            return 0;
+        }
+        let started = Instant::now();
+        let max_wait = Duration::from_secs(12);
+        unsafe {
+            let co_hr = CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
+            let did_init = co_hr >= 0;
+            let mut enumerator: *mut c_void = null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_MM_DEVICE_ENUMERATOR,
+                null_mut(),
+                CLSCTX_ALL,
+                &IID_IMM_DEVICE_ENUMERATOR,
+                &mut enumerator,
+            );
+            if hr >= 0 && !enumerator.is_null() {
+                while started.elapsed() < max_wait {
+                    if stream_active_flag_path().exists() || has_mttvdd_devnode() {
+                        vdd_log("audio_fallback: restore-audio aborted (new stream active)");
+                        break;
+                    }
+                    if is_render_endpoint_active(enumerator, target_dev_id) {
+                        // Give Windows 200ms to auto-switch if it is already transitioning.
+                        std::thread::sleep(Duration::from_millis(200));
+                        if stream_active_flag_path().exists() || has_mttvdd_devnode() {
+                            break;
+                        }
+                        let cur_id = get_default_render_endpoint(enumerator).map(|(id, _)| id);
+                        if cur_id.as_deref() == Some(target_dev_id) {
+                            vdd_log(&format!(
+                                "audio_fallback: prev default already active via Windows auto-switch after {}ms",
+                                started.elapsed().as_millis()
+                            ));
+                        } else {
+                            let dhr = set_default_audio_endpoint(target_dev_id);
+                            vdd_log(&format!(
+                                "audio_fallback: restored prev default after HDMI handshake ({}ms) hr=0x{:08X}",
+                                started.elapsed().as_millis(),
+                                dhr as u32
+                            ));
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                com_release(enumerator);
+            }
+            if did_init {
+                CoUninitialize();
+            }
+        }
+        0
     }
 
     #[link(name = "setupapi")]
@@ -1563,6 +1848,364 @@ mod win {
             required_size: *mut u32,
         ) -> i32;
         fn SetupDiDestroyDeviceInfoList(dev_info_set: *mut c_void) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CryptoApiBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CryptAlgorithmIdentifier {
+        psz_obj_id: *mut u8,
+        parameters: CryptoApiBlob,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CryptBitBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+        c_unused_bits: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CertPublicKeyInfo {
+        algorithm: CryptAlgorithmIdentifier,
+        public_key: CryptBitBlob,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct CertInfo {
+        dw_version: u32,
+        serial_number: CryptoApiBlob,
+        signature_algorithm: CryptAlgorithmIdentifier,
+        issuer: CryptoApiBlob,
+        not_before: FileTime,
+        not_after: FileTime,
+        subject: CryptoApiBlob,
+        subject_public_key_info: CertPublicKeyInfo,
+        issuer_unique_id: CryptBitBlob,
+        subject_unique_id: CryptBitBlob,
+        c_extension: u32,
+        rg_extension: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct CmsgSignerInfoPrefix {
+        dw_version: u32,
+        issuer: CryptoApiBlob,
+        serial_number: CryptoApiBlob,
+    }
+
+    #[repr(C)]
+    struct WinTrustFileInfo {
+        cb_struct: u32,
+        pcwsz_file_path: *const u16,
+        h_file: *mut c_void,
+        pg_known_subject: *mut Guid,
+    }
+
+    #[repr(C)]
+    struct WinTrustData {
+        cb_struct: u32,
+        p_policy_callback_data: *mut c_void,
+        p_sip_client_data: *mut c_void,
+        dw_ui_choice: u32,
+        fdw_revocation_checks: u32,
+        dw_union_choice: u32,
+        p_file: *mut WinTrustFileInfo,
+        dw_state_action: u32,
+        h_wvt_state_data: *mut c_void,
+        pwsz_url_reference: *mut u16,
+        dw_prov_flags: u32,
+        dw_ui_context: u32,
+        p_signature_settings: *mut c_void,
+    }
+
+    #[link(name = "wintrust")]
+    extern "system" {
+        fn WinVerifyTrust(
+            hwnd: *mut c_void,
+            pg_action_id: *mut Guid,
+            p_wvt_data: *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptQueryObject(
+            dw_object_type: u32,
+            pv_object: *const c_void,
+            dw_expected_content_type_flags: u32,
+            dw_expected_format_type_flags: u32,
+            dw_flags: u32,
+            pdw_msg_and_cert_encoding_type: *mut u32,
+            pdw_content_type: *mut u32,
+            pdw_format_type: *mut u32,
+            ph_cert_store: *mut *mut c_void,
+            ph_msg: *mut *mut c_void,
+            ppv_context: *mut *mut c_void,
+        ) -> i32;
+        fn CryptMsgGetParam(
+            h_crypt_msg: *mut c_void,
+            dw_param_type: u32,
+            dw_index: u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+        fn CryptMsgClose(h_crypt_msg: *mut c_void) -> i32;
+        fn CertFindCertificateInStore(
+            h_cert_store: *mut c_void,
+            dw_cert_encoding_type: u32,
+            dw_find_flags: u32,
+            dw_find_type: u32,
+            pv_find_para: *const c_void,
+            p_prev_cert_context: *const c_void,
+        ) -> *const c_void;
+        fn CertGetCertificateContextProperty(
+            p_cert_context: *const c_void,
+            dw_prop_id: u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+        fn CertOpenStore(
+            lpsz_store_provider: *const c_void,
+            dw_encoding_type: u32,
+            h_crypt_prov: usize,
+            dw_flags: u32,
+            pv_para: *const c_void,
+        ) -> *mut c_void;
+        fn CertAddCertificateContextToStore(
+            h_cert_store: *mut c_void,
+            p_cert_context: *const c_void,
+            dw_add_disposition: u32,
+            pp_store_context: *mut *const c_void,
+        ) -> i32;
+        fn CertFreeCertificateContext(p_cert_context: *const c_void) -> i32;
+        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
+    }
+
+    /// E-INST-03: Verify Authenticode signature offline-safe via `WinVerifyTrust`, extract the exact
+    /// leaf signer certificate, and ensure it is trusted in `LocalMachine\TrustedPublisher` so
+    /// `UpdateDriverForPlugAndPlayDevicesW` never blocks headless hosts with a hidden security prompt.
+    pub(crate) fn ensure_authenticode_signer_trusted(
+        file_path: &Path,
+        install_to_store: bool,
+    ) -> Result<(String, bool), String> {
+        const WINTRUST_ACTION_GENERIC_VERIFY_V2: Guid = Guid {
+            data1: 0x00aa_c56b,
+            data2: 0xcd44,
+            data3: 0x11d0,
+            data4: [0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee],
+        };
+        const WTD_UI_NONE: u32 = 2;
+        const WTD_REVOKE_NONE: u32 = 0;
+        const WTD_CHOICE_FILE: u32 = 1;
+        const WTD_STATEACTION_VERIFY: u32 = 1;
+        const WTD_STATEACTION_CLOSE: u32 = 2;
+        const WTD_REVOCATION_CHECK_NONE: u32 = 0x0000_0010;
+        const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_1000;
+        const X509_ASN_ENCODING: u32 = 0x0000_0001;
+        const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000;
+        const CERT_QUERY_OBJECT_FILE: u32 = 1;
+        const CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED: u32 = 1 << 8;
+        const CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED: u32 = 1 << 10;
+        const CERT_QUERY_FORMAT_FLAG_BINARY: u32 = 1 << 1;
+        const CMSG_SIGNER_INFO_PARAM: u32 = 6;
+        const CERT_FIND_SUBJECT_CERT: u32 = 0x000B_0000;
+        const CERT_FIND_EXISTING: u32 = 0x000D_0000;
+        const CERT_SHA1_HASH_PROP_ID: u32 = 3;
+        const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10 as *const c_void;
+        const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 0x0002_0000;
+        const CERT_STORE_ADD_USE_EXISTING: u32 = 2;
+
+        if !file_path.exists() {
+            return Err(format!("signed file not found: {}", file_path.display()));
+        }
+        let path_w = wide(&file_path.to_string_lossy());
+        unsafe {
+            let mut file_info = WinTrustFileInfo {
+                cb_struct: std::mem::size_of::<WinTrustFileInfo>() as u32,
+                pcwsz_file_path: path_w.as_ptr(),
+                h_file: null_mut(),
+                pg_known_subject: null_mut(),
+            };
+            let mut wtd = WinTrustData {
+                cb_struct: std::mem::size_of::<WinTrustData>() as u32,
+                p_policy_callback_data: null_mut(),
+                p_sip_client_data: null_mut(),
+                dw_ui_choice: WTD_UI_NONE,
+                fdw_revocation_checks: WTD_REVOKE_NONE,
+                dw_union_choice: WTD_CHOICE_FILE,
+                p_file: &mut file_info,
+                dw_state_action: WTD_STATEACTION_VERIFY,
+                h_wvt_state_data: null_mut(),
+                pwsz_url_reference: null_mut(),
+                dw_prov_flags: WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL,
+                dw_ui_context: 0,
+                p_signature_settings: null_mut(),
+            };
+            let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+            let invalid_hwnd = (-1isize) as *mut c_void;
+            let verify_rc =
+                WinVerifyTrust(invalid_hwnd, &mut action, (&mut wtd as *mut WinTrustData).cast());
+            wtd.dw_state_action = WTD_STATEACTION_CLOSE;
+            let _ =
+                WinVerifyTrust(invalid_hwnd, &mut action, (&mut wtd as *mut WinTrustData).cast());
+            if verify_rc != 0 {
+                return Err(format!(
+                    "WinVerifyTrust failed rc=0x{:08X} for {}",
+                    verify_rc as u32,
+                    file_path.display()
+                ));
+            }
+
+            let mut encoding = 0u32;
+            let mut content_type = 0u32;
+            let mut format_type = 0u32;
+            let mut h_store: *mut c_void = null_mut();
+            let mut h_msg: *mut c_void = null_mut();
+            let q_ok = CryptQueryObject(
+                CERT_QUERY_OBJECT_FILE,
+                path_w.as_ptr().cast(),
+                CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED | CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                CERT_QUERY_FORMAT_FLAG_BINARY,
+                0,
+                &mut encoding,
+                &mut content_type,
+                &mut format_type,
+                &mut h_store,
+                &mut h_msg,
+                null_mut(),
+            );
+            if q_ok == 0 || h_store.is_null() || h_msg.is_null() {
+                if !h_store.is_null() {
+                    let _ = CertCloseStore(h_store, 0);
+                }
+                if !h_msg.is_null() {
+                    let _ = CryptMsgClose(h_msg);
+                }
+                return Err(format!("CryptQueryObject failed for {}", file_path.display()));
+            }
+
+            let res = (|| -> Result<(String, bool), String> {
+                let mut signer_len = 0u32;
+                if CryptMsgGetParam(h_msg, CMSG_SIGNER_INFO_PARAM, 0, null_mut(), &mut signer_len)
+                    == 0
+                    || (signer_len as usize) < std::mem::size_of::<CmsgSignerInfoPrefix>()
+                {
+                    return Err("CryptMsgGetParam(CMSG_SIGNER_INFO_PARAM) size query failed".into());
+                }
+                let mut signer_buf = vec![0u8; signer_len as usize];
+                if CryptMsgGetParam(
+                    h_msg,
+                    CMSG_SIGNER_INFO_PARAM,
+                    0,
+                    signer_buf.as_mut_ptr().cast(),
+                    &mut signer_len,
+                ) == 0
+                {
+                    return Err("CryptMsgGetParam(CMSG_SIGNER_INFO_PARAM) read failed".into());
+                }
+                let prefix = &*(signer_buf.as_ptr() as *const CmsgSignerInfoPrefix);
+                let mut cert_info: CertInfo = std::mem::zeroed();
+                cert_info.issuer = prefix.issuer;
+                cert_info.serial_number = prefix.serial_number;
+
+                let signer_ctx = CertFindCertificateInStore(
+                    h_store,
+                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                    0,
+                    CERT_FIND_SUBJECT_CERT,
+                    (&cert_info as *const CertInfo).cast(),
+                    null_mut(),
+                );
+                if signer_ctx.is_null() {
+                    return Err("leaf signer certificate not found in PKCS#7 store".into());
+                }
+
+                let inner = (|| -> Result<(String, bool), String> {
+                    let mut hash = [0u8; 20];
+                    let mut hash_len = hash.len() as u32;
+                    if CertGetCertificateContextProperty(
+                        signer_ctx,
+                        CERT_SHA1_HASH_PROP_ID,
+                        hash.as_mut_ptr().cast(),
+                        &mut hash_len,
+                    ) == 0
+                        || hash_len != 20
+                    {
+                        return Err("failed reading signer SHA-1 thumbprint".into());
+                    }
+                    let mut thumb = String::with_capacity(40);
+                    for b in &hash {
+                        let _ = std::fmt::Write::write_fmt(&mut thumb, format_args!("{b:02X}"));
+                    }
+                    if !install_to_store {
+                        return Ok((thumb, false));
+                    }
+
+                    let store_name = wide("TrustedPublisher");
+                    let tp_store = CertOpenStore(
+                        CERT_STORE_PROV_SYSTEM_W,
+                        0,
+                        0,
+                        CERT_SYSTEM_STORE_LOCAL_MACHINE,
+                        store_name.as_ptr().cast(),
+                    );
+                    if tp_store.is_null() {
+                        return Err("CertOpenStore(LocalMachine\\TrustedPublisher) failed".into());
+                    }
+                    let existing = CertFindCertificateInStore(
+                        tp_store,
+                        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                        0,
+                        CERT_FIND_EXISTING,
+                        signer_ctx,
+                        null_mut(),
+                    );
+                    let added = if !existing.is_null() {
+                        let _ = CertFreeCertificateContext(existing);
+                        false
+                    } else {
+                        let ok = CertAddCertificateContextToStore(
+                            tp_store,
+                            signer_ctx,
+                            CERT_STORE_ADD_USE_EXISTING,
+                            null_mut(),
+                        );
+                        if ok == 0 {
+                            let _ = CertCloseStore(tp_store, 0);
+                            return Err(
+                                "CertAddCertificateContextToStore(TrustedPublisher) failed".into(),
+                            );
+                        }
+                        true
+                    };
+                    let _ = CertCloseStore(tp_store, 0);
+                    Ok((thumb, added))
+                })();
+
+                let _ = CertFreeCertificateContext(signer_ctx);
+                inner
+            })();
+
+            let _ = CertCloseStore(h_store, 0);
+            let _ = CryptMsgClose(h_msg);
+            res
+        }
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -1993,16 +2636,118 @@ mod win {
         removed
     }
 
+    fn has_healthy_mttvdd_devnode() -> bool {
+        const SPDRP_SERVICE: u32 = 4;
+        unsafe {
+            let hdev = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, null(), null_mut(), DIGCF_PRESENT);
+            if hdev.is_null() || hdev as isize == -1 {
+                return false;
+            }
+            let mut healthy = false;
+            let mut idx = 0u32;
+            loop {
+                let mut dev = SpDevInfoData {
+                    cb_size: std::mem::size_of::<SpDevInfoData>() as u32,
+                    class_guid: Guid::default(),
+                    dev_inst: 0,
+                    reserved: 0,
+                };
+                if SetupDiEnumDeviceInfo(hdev, idx, &mut dev) == 0 {
+                    break;
+                }
+                idx += 1;
+                let mut buf = vec![0u8; 512];
+                let mut req = 0u32;
+                let mut reg_ty = 0u32;
+                if SetupDiGetDeviceRegistryPropertyW(
+                    hdev,
+                    &mut dev,
+                    SPDRP_HARDWAREID,
+                    &mut reg_ty,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut req,
+                ) != 0
+                {
+                    let u16s: Vec<u16> = (0..buf.len() / 2)
+                        .map(|i| u16::from_le_bytes([buf[2 * i], buf[2 * i + 1]]))
+                        .collect();
+                    let text = String::from_utf16_lossy(&u16s).to_ascii_lowercase();
+                    if text.contains("mttvdd") {
+                        let mut svc_buf = vec![0u8; 256];
+                        let mut svc_req = 0u32;
+                        let mut svc_ty = 0u32;
+                        if SetupDiGetDeviceRegistryPropertyW(
+                            hdev,
+                            &mut dev,
+                            SPDRP_SERVICE,
+                            &mut svc_ty,
+                            svc_buf.as_mut_ptr(),
+                            svc_buf.len() as u32,
+                            &mut svc_req,
+                        ) != 0
+                            && svc_req > 2
+                        {
+                            healthy = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            SetupDiDestroyDeviceInfoList(hdev);
+            healthy
+        }
+    }
+
+    fn ensure_mttvdd_publisher_trusted_for_inf(inf_path: &Path) {
+        let Some(vdd_dir) = inf_path.parent() else {
+            return;
+        };
+        for fname in ["mttvdd.cat", "MttVDD.dll"] {
+            let cand = vdd_dir.join(fname);
+            if cand.exists() {
+                match ensure_authenticode_signer_trusted(&cand, true) {
+                    Ok((thumb, added)) => {
+                        if added {
+                            vdd_log(&format!(
+                                "create_mttvdd_devnode: added TrustedPublisher signer thumb={thumb} from {fname}"
+                            ));
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        vdd_log(&format!(
+                            "create_mttvdd_devnode WARN: TrustedPublisher check failed for {fname}: {e}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     fn create_mttvdd_devnode(inf_path: &Path) -> bool {
         if !inf_path.exists() {
             return false;
         }
         let inf_str = inf_path.to_string_lossy().to_string();
         unsafe {
-            if has_mttvdd_devnode() {
-                // Already attached (e.g. via pre-warm on aligned GPU) -> skip redundant INSTALLFLAG_FORCE reinstall.
+            if has_healthy_mttvdd_devnode() {
+                // Already attached with a bound driver (e.g. via pre-warm on aligned GPU) -> skip redundant reinstall.
                 return true;
             }
+            if has_mttvdd_devnode() {
+                // E-INST-03: Clean up any driverless orphan ROOT\MTTVDD\0000 devnode left by an earlier failed install.
+                let removed = remove_all_mttvdd_devnodes();
+                vdd_log(&format!(
+                    "create_mttvdd_devnode: cleaned driverless orphan MttVDD devnode removed={removed}"
+                ));
+            }
+
+            // E-INST-03: Ensure SignPath publisher cert is trusted in LocalMachine\TrustedPublisher
+            // BEFORE calling UpdateDriverForPlugAndPlayDevicesW so headless hosts never hang on a
+            // hidden Windows Security prompt.
+            ensure_mttvdd_publisher_trusted_for_inf(inf_path);
+
             let mut created_fresh = false;
             {
                 let hdev = SetupDiCreateDeviceInfoList(&GUID_DEVCLASS_DISPLAY, null_mut());
@@ -2044,31 +2789,66 @@ mod win {
                 }
             }
 
-            let newdev = wide("newdev.dll");
-            let hmod = LoadLibraryW(newdev.as_ptr());
-            if hmod.is_null() {
-                if created_fresh {
-                    let _ = remove_all_mttvdd_devnodes();
+            // E-INST-03: Run UpdateDriverForPlugAndPlayDevicesW on a worker thread with a hard 15s
+            // timeout so an unexpected Windows Security prompt or PnP deadlock can NEVER hang
+            // ishine-host.exe's `Do Cmd` indefinitely.
+            let (tx, rx) = std::sync::mpsc::channel::<(bool, i32)>();
+            let inf_for_thread = inf_str.clone();
+            std::thread::spawn(move || {
+                let newdev = wide("newdev.dll");
+                let hmod = LoadLibraryW(newdev.as_ptr());
+                if hmod.is_null() {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+                    let _ = tx.send((false, err));
+                    return;
                 }
-                return false;
-            }
-            let proc_ptr = GetProcAddress(hmod, c"UpdateDriverForPlugAndPlayDevicesW".as_ptr().cast());
-            let mut ok = false;
-            if !proc_ptr.is_null() {
-                type UpdateFn = unsafe extern "system" fn(
-                    *mut c_void,
-                    *const u16,
-                    *const u16,
-                    u32,
-                    *mut i32,
-                ) -> i32;
-                let func: UpdateFn = std::mem::transmute(proc_ptr);
-                let hw = wide(r"Root\MttVDD");
-                let inf_w = wide(&inf_str);
-                let mut reboot = 0i32;
-                ok = func(null_mut(), hw.as_ptr(), inf_w.as_ptr(), INSTALLFLAG_FORCE, &mut reboot) != 0;
-            }
-            FreeLibrary(hmod);
+                let proc_ptr =
+                    GetProcAddress(hmod, c"UpdateDriverForPlugAndPlayDevicesW".as_ptr().cast());
+                let mut ok = false;
+                let mut last_err = 0i32;
+                if !proc_ptr.is_null() {
+                    type UpdateFn = unsafe extern "system" fn(
+                        *mut c_void,
+                        *const u16,
+                        *const u16,
+                        u32,
+                        *mut i32,
+                    ) -> i32;
+                    let func: UpdateFn = std::mem::transmute(proc_ptr);
+                    let hw = wide(r"Root\MttVDD");
+                    let inf_w = wide(&inf_for_thread);
+                    let mut reboot = 0i32;
+                    ok = func(
+                        null_mut(),
+                        hw.as_ptr(),
+                        inf_w.as_ptr(),
+                        INSTALLFLAG_FORCE,
+                        &mut reboot,
+                    ) != 0;
+                    if !ok {
+                        last_err = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+                    }
+                }
+                FreeLibrary(hmod);
+                let _ = tx.send((ok, last_err));
+            });
+
+            let ok = match rx.recv_timeout(Duration::from_secs(15)) {
+                Ok((true, _)) => true,
+                Ok((false, err)) => {
+                    vdd_log(&format!(
+                        "create_mttvdd_devnode ERROR: UpdateDriverForPlugAndPlayDevicesW failed err={err} (0x{:08X})",
+                        err as u32
+                    ));
+                    false
+                }
+                Err(_) => {
+                    vdd_log(
+                        "create_mttvdd_devnode ERROR: UpdateDriverForPlugAndPlayDevicesW timed out after 15s (possible untrusted publisher prompt)",
+                    );
+                    false
+                }
+            };
             if !ok && created_fresh {
                 let _ = remove_all_mttvdd_devnodes();
             }
@@ -2076,37 +2856,113 @@ mod win {
         }
     }
 
-    fn restore_physical_displays(snap_file: &Path) -> bool {
+    pub(crate) fn prepare_snapshot_paths_clear_target_modes(
+        paths: &[DisplayConfigPathInfo],
+    ) -> Vec<DisplayConfigPathInfo> {
+        let mut out = paths.to_vec();
+        for p in &mut out {
+            p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+            p.target_info.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        }
+        out
+    }
+
+    pub(crate) fn prepare_snapshot_paths_only(
+        paths: &[DisplayConfigPathInfo],
+    ) -> Vec<DisplayConfigPathInfo> {
+        let mut out = paths.to_vec();
+        for p in &mut out {
+            p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+            p.source_info.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            p.target_info.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        }
+        out
+    }
+
+    /// Restore pre-stream physical display topology.
+    /// Returns `(restored_ok, expected_physical_count)`.
+    ///
+    /// E-HOST-02: After long streams (e.g. ~10h `blank_physical=true`), DP/HDMI monitors waking from
+    /// deep sleep may reject exact saved mode descriptors with `ERROR_BAD_CONFIGURATION (1610)`.
+    /// Retry with cleared target modes (preserving source positions & Primary `(0,0)`) and then
+    /// paths-only topology BEFORE falling back to CCD DB; never call `SDC_USE_DATABASE_CURRENT`
+    /// while `Root\MttVDD` is still attached (because that DB key stores the blanked single-VDD state).
+    fn restore_physical_displays(snap_file: &Path, allow_ccd_db_fallback: bool) -> (bool, usize) {
         let mut restored = false;
+        let mut expected_phys = 0usize;
         if let Some((paths, modes)) = load_snapshot(snap_file) {
+            expected_phys = paths.len();
             if !paths.is_empty() {
-                let rc = unsafe {
+                let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+                let rc1 = unsafe {
                     SetDisplayConfig(
                         paths.len() as u32,
                         paths.as_ptr(),
                         modes.len() as u32,
                         modes.as_ptr(),
-                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                        flags,
                     )
                 };
-                if rc == ERROR_SUCCESS {
+                if rc1 == ERROR_SUCCESS {
                     restored = true;
                 } else {
-                    vdd_log(&format!("restore_physical_displays snapshot rc={rc} -> falling back to CCD DB"));
+                    let paths_no_target = prepare_snapshot_paths_clear_target_modes(&paths);
+                    let rc2 = unsafe {
+                        SetDisplayConfig(
+                            paths_no_target.len() as u32,
+                            paths_no_target.as_ptr(),
+                            modes.len() as u32,
+                            modes.as_ptr(),
+                            flags,
+                        )
+                    };
+                    if rc2 == ERROR_SUCCESS {
+                        vdd_log(&format!(
+                            "restore_physical_displays snapshot exact rc={rc1} -> recovered via cleared target modes (paths={})",
+                            paths.len()
+                        ));
+                        restored = true;
+                    } else {
+                        let paths_only = prepare_snapshot_paths_only(&paths);
+                        let rc3 = unsafe {
+                            SetDisplayConfig(
+                                paths_only.len() as u32,
+                                paths_only.as_ptr(),
+                                0,
+                                null(),
+                                flags,
+                            )
+                        };
+                        if rc3 == ERROR_SUCCESS {
+                            vdd_log(&format!(
+                                "restore_physical_displays snapshot rc1={rc1} rc2={rc2} -> recovered via paths-only topology (paths={})",
+                                paths.len()
+                            ));
+                            restored = true;
+                        } else {
+                            vdd_log(&format!(
+                                "restore_physical_displays snapshot failed rc1={rc1} rc2={rc2} rc3={rc3} (allow_ccd_db={allow_ccd_db_fallback})"
+                            ));
+                        }
+                    }
                 }
             }
         }
-        if !restored {
+        if !restored && allow_ccd_db_fallback {
             let rc_db = unsafe {
                 SetDisplayConfig(0, null(), 0, null(), SDC_APPLY | SDC_USE_DATABASE_CURRENT)
             };
             if rc_db == ERROR_SUCCESS {
+                vdd_log("restore_physical_displays recovered via CCD DB (post-VDD detach)");
                 restored = true;
             } else {
                 let rc_ext = unsafe {
                     SetDisplayConfig(0, null(), 0, null(), SDC_APPLY | SDC_TOPOLOGY_EXTEND)
                 };
                 if rc_ext == ERROR_SUCCESS {
+                    vdd_log(&format!(
+                        "restore_physical_displays recovered via EXTEND (rc_db={rc_db})"
+                    ));
                     restored = true;
                 } else {
                     vdd_log(&format!(
@@ -2115,7 +2971,39 @@ mod win {
                 }
             }
         }
-        restored
+        (restored, expected_phys)
+    }
+
+    /// Wait up to `max_wait` for physical displays (especially DP/HDMI displays waking from long
+    /// deep sleep) to appear as active non-VDD CCD paths so `restore_window_positions()` and
+    /// `rescue_offscreen_windows()` observe valid desktop coordinates.
+    fn wait_for_physical_displays_ready(expected_phys: usize, max_wait: Duration) -> usize {
+        if expected_phys == 0 {
+            // Truly headless host (no physical monitors before stream) -> brief PnP settle only.
+            std::thread::sleep(Duration::from_millis(200));
+            return 0;
+        }
+        let target = expected_phys;
+        let started = Instant::now();
+        let mut last_active = 0usize;
+        while started.elapsed() < max_wait {
+            if let Ok((paths, _)) = query_display_config(QDC_ONLY_ACTIVE_PATHS) {
+                last_active = paths.iter().filter(|p| !is_vdd_path(p)).count();
+                if last_active >= target {
+                    // Brief settle tick so Explorer/DWM updates MonitorFromRect bounds.
+                    std::thread::sleep(Duration::from_millis(150));
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        if started.elapsed() >= Duration::from_millis(350) || last_active < target {
+            vdd_log(&format!(
+                "wait_for_physical_displays_ready: expected={expected_phys} active={last_active} elapsed_ms={}",
+                started.elapsed().as_millis()
+            ));
+        }
+        last_active
     }
 
     const DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE: u32 = 1;
@@ -3104,16 +3992,21 @@ mod win {
         }
         let (work_dx, work_dy) = primary_work_offset();
 
+        let total = saved.len();
         let mut restored = 0u32;
+        let mut skipped_gone = 0u32;
+        let mut skipped_offscreen = 0u32;
         for item in saved {
             let hwnd = item.hwnd as *mut c_void;
             if hwnd.is_null() || !is_window_responsive(hwnd) {
+                skipped_gone += 1;
                 continue;
             }
             unsafe {
                 let mut cur_pid: u32 = 0;
                 let _ = GetWindowThreadProcessId(hwnd, &mut cur_pid);
                 if cur_pid == 0 || cur_pid != item.pid {
+                    skipped_gone += 1;
                     continue;
                 }
                 // Verify target coordinates still intersect an active monitor (never push off-screen).
@@ -3128,6 +4021,7 @@ mod win {
                     item.orig_rect.into()
                 };
                 if MonitorFromRect(&check_rect, MONITOR_DEFAULTTONULL).is_null() {
+                    skipped_offscreen += 1;
                     continue;
                 }
 
@@ -3215,7 +4109,9 @@ mod win {
                 }
             }
         }
-        vdd_log(&format!("restore_window_positions: restored={restored}"));
+        vdd_log(&format!(
+            "restore_window_positions: total={total} restored={restored} skipped_gone={skipped_gone} skipped_offscreen={skipped_offscreen}"
+        ));
     }
 
     unsafe extern "system" fn collect_monitor_rect_cb(
@@ -3925,20 +4821,25 @@ mod win {
         //    so the independent `{Physical}` CCD topology always restores untouched).
         let vdd_target = (vdd_path.target_info.adapter_id, vdd_path.target_info.id);
         if policy.blank_physical_displays || !has_physical {
+            let pre_stream_audio_default = capture_current_default_render_endpoint();
             let rc = apply_single_vdd_topology_with_retry(vdd_path, vdd_target);
             if rc != ERROR_SUCCESS {
                 // Immediate atomic rollback — never leave Host black-screened!
                 vdd_log(&format!("cmd_up ERROR: SetDisplayConfig blank_physical failed rc={rc} -> rolling back"));
-                restore_physical_displays(&snap_file);
+                let (rb_ok, _) = restore_physical_displays(&snap_file, false);
                 std::thread::sleep(Duration::from_millis(150));
                 let _ = remove_all_mttvdd_devnodes();
+                if !rb_ok {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let _ = restore_physical_displays(&snap_file, true);
+                }
                 let _ = std::fs::remove_file(&snap_file);
                 return 2;
             }
             std::thread::sleep(Duration::from_millis(200));
             let _ = apply_vdd_mode_ccd(&policy, Some(vdd_target), true);
             let _ = verify_and_stabilize_blank_physical(vdd_target, &policy);
-            ensure_stream_audio_fallback();
+            ensure_stream_audio_fallback(pre_stream_audio_default);
         } else {
             // Always-VDD with physical displays ON:
             // Extend topology so physical displays stay lit, apply exact VDD resolution/Hz via CCD,
@@ -3992,11 +4893,17 @@ mod win {
         let had_snap = snap_file.exists();
         let had_dev = has_mttvdd_devnode();
 
-        // 1. Always restore original physical display topology & Primary display FIRST.
+        // 1. Try restoring physical display topology from snapshot FIRST (stages 1-3 only while
+        //    Root\MttVDD is attached so we NEVER load the `{Physical + MttVDD}` blanked CCD DB).
         let mut restored_ok = !had_snap;
-        if had_snap || had_dev {
-            restored_ok = restore_physical_displays(&snap_file);
-            std::thread::sleep(Duration::from_millis(220));
+        let mut expected_phys = 0usize;
+        if had_snap {
+            let (ok, exp) = restore_physical_displays(&snap_file, !had_dev);
+            restored_ok = ok;
+            expected_phys = exp;
+            if restored_ok {
+                std::thread::sleep(Duration::from_millis(220));
+            }
         }
 
         // 2. Always remove Root\MttVDD on disconnect so VDD stays 100% detached while idle.
@@ -4005,11 +4912,22 @@ mod win {
         } else {
             0
         };
+
+        // 3. E-HOST-02: If snapshot failed while MttVDD was attached (e.g. rc=1610 after ~10h sleep)
+        //    or no snapshot existed, now that Root\MttVDD is removed, retry snapshot + `{Physical}` CCD DB.
+        if !restored_ok && (had_snap || had_dev || removed > 0) {
+            std::thread::sleep(Duration::from_millis(250));
+            let (ok2, exp2) = restore_physical_displays(&snap_file, true);
+            restored_ok = ok2;
+            if exp2 > expected_phys {
+                expected_phys = exp2;
+            }
+        }
         if restored_ok || !has_mttvdd_devnode() {
             let _ = std::fs::remove_file(&snap_file);
         }
         if had_snap || had_dev || removed > 0 {
-            std::thread::sleep(Duration::from_millis(200));
+            wait_for_physical_displays_ready(expected_phys, Duration::from_millis(2500));
         }
         restore_stream_audio_fallback();
         restore_window_positions();
@@ -4127,25 +5045,40 @@ mod win {
         };
         remove_stream_active_flag_and_wait();
         let snap_file = snapshot_path();
+        let had_snap = snap_file.exists();
+        let had_dev = has_mttvdd_devnode();
         let mut changed = false;
-        let mut restored_ok = !snap_file.exists();
-        if snap_file.exists() {
+        let mut restored_ok = !had_snap;
+        let mut expected_phys = 0usize;
+        if had_snap {
             vdd_log("cmd_recover restoring physical displays from snapshot");
-            restored_ok = restore_physical_displays(&snap_file);
-            std::thread::sleep(Duration::from_millis(220));
+            let (ok, exp) = restore_physical_displays(&snap_file, !had_dev);
+            restored_ok = ok;
+            expected_phys = exp;
+            if restored_ok {
+                std::thread::sleep(Duration::from_millis(220));
+            }
             changed = true;
         }
-        if has_mttvdd_devnode() {
+        if had_dev {
             vdd_log("cmd_recover removing stale MttVDD devnode");
             let removed = remove_all_mttvdd_devnodes();
             vdd_log(&format!("cmd_recover completed removed={removed}"));
             changed = true;
         }
+        if !restored_ok && changed {
+            std::thread::sleep(Duration::from_millis(250));
+            let (ok2, exp2) = restore_physical_displays(&snap_file, true);
+            restored_ok = ok2;
+            if exp2 > expected_phys {
+                expected_phys = exp2;
+            }
+        }
         if snap_file.exists() && (restored_ok || !has_mttvdd_devnode()) {
             let _ = std::fs::remove_file(&snap_file);
         }
         if changed {
-            std::thread::sleep(Duration::from_millis(200));
+            wait_for_physical_displays_ready(expected_phys, Duration::from_millis(2500));
         }
         restore_stream_audio_fallback();
         restore_window_positions();
@@ -4163,8 +5096,8 @@ mod win {
         let snap_file = snapshot_path();
         if snap_file.exists() {
             vdd_log("cmd_restore_display restoring physical displays from snapshot");
-            let ok = restore_physical_displays(&snap_file);
-            std::thread::sleep(Duration::from_millis(250));
+            let (ok, expected_phys) = restore_physical_displays(&snap_file, !has_mttvdd_devnode());
+            wait_for_physical_displays_ready(expected_phys, Duration::from_millis(2500));
             if ok {
                 let _ = std::fs::remove_file(&snap_file);
             }
@@ -4688,6 +5621,10 @@ fn main() {
         "pnp-sync" => win::cmd_pnp_sync(),
         "pre-warm" => win::cmd_pre_warm(),
         "restore-display" => win::cmd_restore_display(),
+        "restore-audio" => {
+            let dev_id = std::env::args().nth(2).unwrap_or_default();
+            win::cmd_restore_audio(&dev_id)
+        }
         "up" => win::cmd_up(),
         "down" => win::cmd_down(false),
         "recover" => win::cmd_recover(),
@@ -4720,6 +5657,7 @@ mod tests {
             enabled: false,
             always_use_virtual_display: true,
             blank_physical_displays: true,
+            auto_gather_windows: false,
             width: 2560,
             height: 1440,
             refresh_rate: 120,
@@ -4997,5 +5935,73 @@ mod tests {
             "LG ULTRAGEAR",
             r"\\?\DISPLAY#GSM5B9F#5&1234&0&UID4352#{...}",
         ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verifies_mttvdd_signer_and_rejects_unsigned_file() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root");
+        let cat = repo_root.join(r"vendor\vdd\VirtualDisplayDriver\mttvdd.cat");
+        if cat.exists() {
+            let (thumb, added) = win::ensure_authenticode_signer_trusted(&cat, false)
+                .expect("mttvdd.cat must pass WinVerifyTrust");
+            assert_eq!(thumb, "3CF8CF26D8BA266C3A483AB7D26D4A818E317D76");
+            assert!(!added);
+        }
+        let tmp = std::env::temp_dir().join(format!("vddctl-unsigned-{}.cat", std::process::id()));
+        std::fs::write(&tmp, b"UNSIGNED_DATA").unwrap();
+        let err = win::ensure_authenticode_signer_trusted(&tmp, false);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(err.is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn snapshot_fallback_paths_clear_stale_mode_indices_and_keep_topology() {
+        let mut p = win::DisplayConfigPathInfo::default();
+        p.source_info.id = 1;
+        p.source_info.mode_info_idx = 2;
+        p.target_info.id = 42;
+        p.target_info.mode_info_idx = 3;
+        p.flags = 0;
+
+        let cleared_target = win::prepare_snapshot_paths_clear_target_modes(&[p]);
+        assert_eq!(cleared_target.len(), 1);
+        assert_eq!(cleared_target[0].source_info.id, 1);
+        assert_eq!(cleared_target[0].source_info.mode_info_idx, 2);
+        assert_eq!(cleared_target[0].target_info.id, 42);
+        assert_eq!(cleared_target[0].target_info.mode_info_idx, 0xFFFF_FFFF);
+        assert_eq!(cleared_target[0].flags, 1);
+
+        let paths_only = win::prepare_snapshot_paths_only(&[p]);
+        assert_eq!(paths_only[0].source_info.id, 1);
+        assert_eq!(paths_only[0].source_info.mode_info_idx, 0xFFFF_FFFF);
+        assert_eq!(paths_only[0].target_info.id, 42);
+        assert_eq!(paths_only[0].target_info.mode_info_idx, 0xFFFF_FFFF);
+        assert_eq!(paths_only[0].flags, 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn audio_fallback_state_is_backward_compatible() {
+        let legacy = r#"{"device_id":"{0.0.0.0}.{abc}","friendly_name":"Steam Streaming Speakers"}"#;
+        let parsed: win::AudioFallbackState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.device_id, "{0.0.0.0}.{abc}");
+        assert!(parsed.prev_default_id.is_none());
+        assert!(parsed.prev_default_name.is_none());
+
+        let modern = win::AudioFallbackState {
+            device_id: "{0.0.0.0}.{virt}".into(),
+            friendly_name: "Steam Streaming Speakers".into(),
+            prev_default_id: Some("{0.0.0.0}.{hdmi}".into()),
+            prev_default_name: Some("EP-HDMI-RX".into()),
+        };
+        let json = serde_json::to_string(&modern).unwrap();
+        let roundtrip: win::AudioFallbackState = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.prev_default_id.as_deref(), Some("{0.0.0.0}.{hdmi}"));
+        assert_eq!(roundtrip.prev_default_name.as_deref(), Some("EP-HDMI-RX"));
     }
 }

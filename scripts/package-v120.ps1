@@ -70,7 +70,9 @@ if (-not $SkipBuild) {
   }
 }
 
-$dist = Join-Path (Split-Path -Parent $root) 'Output\iRemote'
+$parentDir = Split-Path -Parent $root
+$antigravityRoot = if ((Split-Path -Leaf $parentDir) -ieq 'Project') { Split-Path -Parent $parentDir } else { $parentDir }
+$dist = Join-Path $antigravityRoot 'Output\iRemote'
 $stageRoot = Join-Path $env:TEMP "iremote-stage-$hostVer-$clientVer"
 $hostStage = Join-Path $stageRoot 'iShine'
 $clientStage = Join-Path $stageRoot 'iRemote'

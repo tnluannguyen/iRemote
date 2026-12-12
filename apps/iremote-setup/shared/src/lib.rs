@@ -653,6 +653,456 @@ mod win {
         matches!(silent_cmd(program).args(args).output(), Ok(o) if o.status.success())
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WinGuid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CryptoApiBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CryptAlgorithmIdentifier {
+        psz_obj_id: *mut u8,
+        parameters: CryptoApiBlob,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CryptBitBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+        c_unused_bits: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CertPublicKeyInfo {
+        algorithm: CryptAlgorithmIdentifier,
+        public_key: CryptBitBlob,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct CertInfo {
+        dw_version: u32,
+        serial_number: CryptoApiBlob,
+        signature_algorithm: CryptAlgorithmIdentifier,
+        issuer: CryptoApiBlob,
+        not_before: FileTime,
+        not_after: FileTime,
+        subject: CryptoApiBlob,
+        subject_public_key_info: CertPublicKeyInfo,
+        issuer_unique_id: CryptBitBlob,
+        subject_unique_id: CryptBitBlob,
+        c_extension: u32,
+        rg_extension: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct CmsgSignerInfoPrefix {
+        dw_version: u32,
+        issuer: CryptoApiBlob,
+        serial_number: CryptoApiBlob,
+    }
+
+    #[repr(C)]
+    struct WinTrustFileInfo {
+        cb_struct: u32,
+        pcwsz_file_path: *const u16,
+        h_file: *mut c_void,
+        pg_known_subject: *mut WinGuid,
+    }
+
+    #[repr(C)]
+    struct WinTrustData {
+        cb_struct: u32,
+        p_policy_callback_data: *mut c_void,
+        p_sip_client_data: *mut c_void,
+        dw_ui_choice: u32,
+        fdw_revocation_checks: u32,
+        dw_union_choice: u32,
+        p_file: *mut WinTrustFileInfo,
+        dw_state_action: u32,
+        h_wvt_state_data: *mut c_void,
+        pwsz_url_reference: *mut u16,
+        dw_prov_flags: u32,
+        dw_ui_context: u32,
+        p_signature_settings: *mut c_void,
+    }
+
+    #[link(name = "wintrust")]
+    extern "system" {
+        fn WinVerifyTrust(
+            hwnd: *mut c_void,
+            pg_action_id: *mut WinGuid,
+            p_wvt_data: *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptQueryObject(
+            dw_object_type: u32,
+            pv_object: *const c_void,
+            dw_expected_content_type_flags: u32,
+            dw_expected_format_type_flags: u32,
+            dw_flags: u32,
+            pdw_msg_and_cert_encoding_type: *mut u32,
+            pdw_content_type: *mut u32,
+            pdw_format_type: *mut u32,
+            ph_cert_store: *mut *mut c_void,
+            ph_msg: *mut *mut c_void,
+            ppv_context: *mut *mut c_void,
+        ) -> i32;
+        fn CryptMsgGetParam(
+            h_crypt_msg: *mut c_void,
+            dw_param_type: u32,
+            dw_index: u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+        fn CryptMsgClose(h_crypt_msg: *mut c_void) -> i32;
+        fn CertFindCertificateInStore(
+            h_cert_store: *mut c_void,
+            dw_cert_encoding_type: u32,
+            dw_find_flags: u32,
+            dw_find_type: u32,
+            pv_find_para: *const c_void,
+            p_prev_cert_context: *const c_void,
+        ) -> *const c_void;
+        fn CertGetCertificateContextProperty(
+            p_cert_context: *const c_void,
+            dw_prop_id: u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+        fn CertOpenStore(
+            lpsz_store_provider: *const c_void,
+            dw_encoding_type: u32,
+            h_crypt_prov: usize,
+            dw_flags: u32,
+            pv_para: *const c_void,
+        ) -> *mut c_void;
+        fn CertAddCertificateContextToStore(
+            h_cert_store: *mut c_void,
+            p_cert_context: *const c_void,
+            dw_add_disposition: u32,
+            pp_store_context: *mut *const c_void,
+        ) -> i32;
+        fn CertFreeCertificateContext(p_cert_context: *const c_void) -> i32;
+        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
+    }
+
+    fn setup_log(install_dir: &Path, msg: &str) {
+        let logs_dir = install_dir.join("logs");
+        let _ = fs::create_dir_all(&logs_dir);
+        let log_path = logs_dir.join("setup.log");
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(f, "[{ts}] [setup] {msg}");
+        }
+    }
+
+    /// Verify a signed catalog/binary with Windows Authenticode (`WinVerifyTrust`, offline-safe),
+    /// extract its exact leaf signer certificate, and optionally install it into
+    /// `LocalMachine\TrustedPublisher` if missing. Returns `(sha1_thumbprint_upper, newly_added)`.
+    pub(crate) fn ensure_authenticode_signer_trusted(
+        file_path: &Path,
+        install_to_store: bool,
+    ) -> Result<(String, bool), String> {
+        const WINTRUST_ACTION_GENERIC_VERIFY_V2: WinGuid = WinGuid {
+            data1: 0x00aa_c56b,
+            data2: 0xcd44,
+            data3: 0x11d0,
+            data4: [0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee],
+        };
+        const WTD_UI_NONE: u32 = 2;
+        const WTD_REVOKE_NONE: u32 = 0;
+        const WTD_CHOICE_FILE: u32 = 1;
+        const WTD_STATEACTION_VERIFY: u32 = 1;
+        const WTD_STATEACTION_CLOSE: u32 = 2;
+        const WTD_REVOCATION_CHECK_NONE: u32 = 0x0000_0010;
+        const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_1000;
+        const X509_ASN_ENCODING: u32 = 0x0000_0001;
+        const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000;
+        const CERT_QUERY_OBJECT_FILE: u32 = 1;
+        const CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED: u32 = 1 << 8;
+        const CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED: u32 = 1 << 10;
+        const CERT_QUERY_FORMAT_FLAG_BINARY: u32 = 1 << 1;
+        const CMSG_SIGNER_INFO_PARAM: u32 = 6;
+        const CERT_FIND_SUBJECT_CERT: u32 = 0x000B_0000;
+        const CERT_FIND_EXISTING: u32 = 0x000D_0000;
+        const CERT_SHA1_HASH_PROP_ID: u32 = 3;
+        const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10 as *const c_void;
+        const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 0x0002_0000;
+        const CERT_STORE_ADD_USE_EXISTING: u32 = 2;
+
+        if !file_path.exists() {
+            return Err(format!("signed file not found: {}", file_path.display()));
+        }
+        let path_w = wide(&file_path.to_string_lossy());
+        unsafe {
+            let mut file_info = WinTrustFileInfo {
+                cb_struct: std::mem::size_of::<WinTrustFileInfo>() as u32,
+                pcwsz_file_path: path_w.as_ptr(),
+                h_file: null_mut(),
+                pg_known_subject: null_mut(),
+            };
+            let mut wtd = WinTrustData {
+                cb_struct: std::mem::size_of::<WinTrustData>() as u32,
+                p_policy_callback_data: null_mut(),
+                p_sip_client_data: null_mut(),
+                dw_ui_choice: WTD_UI_NONE,
+                fdw_revocation_checks: WTD_REVOKE_NONE,
+                dw_union_choice: WTD_CHOICE_FILE,
+                p_file: &mut file_info,
+                dw_state_action: WTD_STATEACTION_VERIFY,
+                h_wvt_state_data: null_mut(),
+                pwsz_url_reference: null_mut(),
+                dw_prov_flags: WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL,
+                dw_ui_context: 0,
+                p_signature_settings: null_mut(),
+            };
+            let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+            let invalid_hwnd = (-1isize) as *mut c_void;
+            let verify_rc = WinVerifyTrust(invalid_hwnd, &mut action, (&mut wtd as *mut WinTrustData).cast());
+            wtd.dw_state_action = WTD_STATEACTION_CLOSE;
+            let _ = WinVerifyTrust(invalid_hwnd, &mut action, (&mut wtd as *mut WinTrustData).cast());
+            if verify_rc != 0 {
+                return Err(format!(
+                    "WinVerifyTrust failed rc=0x{:08X} for {}",
+                    verify_rc as u32,
+                    file_path.display()
+                ));
+            }
+
+            let mut encoding = 0u32;
+            let mut content_type = 0u32;
+            let mut format_type = 0u32;
+            let mut h_store: *mut c_void = null_mut();
+            let mut h_msg: *mut c_void = null_mut();
+            let q_ok = CryptQueryObject(
+                CERT_QUERY_OBJECT_FILE,
+                path_w.as_ptr().cast(),
+                CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED | CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                CERT_QUERY_FORMAT_FLAG_BINARY,
+                0,
+                &mut encoding,
+                &mut content_type,
+                &mut format_type,
+                &mut h_store,
+                &mut h_msg,
+                null_mut(),
+            );
+            if q_ok == 0 || h_store.is_null() || h_msg.is_null() {
+                if !h_store.is_null() {
+                    let _ = CertCloseStore(h_store, 0);
+                }
+                if !h_msg.is_null() {
+                    let _ = CryptMsgClose(h_msg);
+                }
+                return Err(format!("CryptQueryObject failed for {}", file_path.display()));
+            }
+
+            let res = (|| -> Result<(String, bool), String> {
+                let mut signer_len = 0u32;
+                if CryptMsgGetParam(h_msg, CMSG_SIGNER_INFO_PARAM, 0, null_mut(), &mut signer_len) == 0
+                    || (signer_len as usize) < std::mem::size_of::<CmsgSignerInfoPrefix>()
+                {
+                    return Err("CryptMsgGetParam(CMSG_SIGNER_INFO_PARAM) size query failed".into());
+                }
+                let mut signer_buf = vec![0u8; signer_len as usize];
+                if CryptMsgGetParam(
+                    h_msg,
+                    CMSG_SIGNER_INFO_PARAM,
+                    0,
+                    signer_buf.as_mut_ptr().cast(),
+                    &mut signer_len,
+                ) == 0
+                {
+                    return Err("CryptMsgGetParam(CMSG_SIGNER_INFO_PARAM) read failed".into());
+                }
+                let prefix = &*(signer_buf.as_ptr() as *const CmsgSignerInfoPrefix);
+                let mut cert_info: CertInfo = std::mem::zeroed();
+                cert_info.issuer = prefix.issuer;
+                cert_info.serial_number = prefix.serial_number;
+
+                let signer_ctx = CertFindCertificateInStore(
+                    h_store,
+                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                    0,
+                    CERT_FIND_SUBJECT_CERT,
+                    (&cert_info as *const CertInfo).cast(),
+                    null_mut(),
+                );
+                if signer_ctx.is_null() {
+                    return Err("leaf signer certificate not found in PKCS#7 store".into());
+                }
+
+                let inner = (|| -> Result<(String, bool), String> {
+                    let mut hash = [0u8; 20];
+                    let mut hash_len = hash.len() as u32;
+                    if CertGetCertificateContextProperty(
+                        signer_ctx,
+                        CERT_SHA1_HASH_PROP_ID,
+                        hash.as_mut_ptr().cast(),
+                        &mut hash_len,
+                    ) == 0
+                        || hash_len != 20
+                    {
+                        return Err("failed reading signer SHA-1 thumbprint".into());
+                    }
+                    let mut thumb = String::with_capacity(40);
+                    for b in &hash {
+                        let _ = std::fmt::Write::write_fmt(&mut thumb, format_args!("{b:02X}"));
+                    }
+                    if !install_to_store {
+                        return Ok((thumb, false));
+                    }
+
+                    let store_name = wide("TrustedPublisher");
+                    let tp_store = CertOpenStore(
+                        CERT_STORE_PROV_SYSTEM_W,
+                        0,
+                        0,
+                        CERT_SYSTEM_STORE_LOCAL_MACHINE,
+                        store_name.as_ptr().cast(),
+                    );
+                    if tp_store.is_null() {
+                        return Err("CertOpenStore(LocalMachine\\TrustedPublisher) failed".into());
+                    }
+                    let existing = CertFindCertificateInStore(
+                        tp_store,
+                        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                        0,
+                        CERT_FIND_EXISTING,
+                        signer_ctx,
+                        null_mut(),
+                    );
+                    let added = if !existing.is_null() {
+                        let _ = CertFreeCertificateContext(existing);
+                        false
+                    } else {
+                        let ok = CertAddCertificateContextToStore(
+                            tp_store,
+                            signer_ctx,
+                            CERT_STORE_ADD_USE_EXISTING,
+                            null_mut(),
+                        );
+                        if ok == 0 {
+                            let _ = CertCloseStore(tp_store, 0);
+                            return Err("CertAddCertificateContextToStore(TrustedPublisher) failed".into());
+                        }
+                        true
+                    };
+                    let _ = CertCloseStore(tp_store, 0);
+                    Ok((thumb, added))
+                })();
+
+                let _ = CertFreeCertificateContext(signer_ctx);
+                inner
+            })();
+
+            let _ = CertCloseStore(h_store, 0);
+            let _ = CryptMsgClose(h_msg);
+            res
+        }
+    }
+
+    fn stage_mttvdd_driver(install_dir: &Path, vdd_dir: &Path) {
+        let inf_path = vdd_dir.join("MttVDD.inf");
+        if !inf_path.exists() {
+            return;
+        }
+        // E-INST-03: MttVDD.cat is Authenticode-signed by SignPath Foundation (non-WHQL).
+        // Trust its verified leaf signer in LocalMachine\TrustedPublisher BEFORE invoking
+        // pnputil /add-driver so clean Windows machines never fail with 0xe0000242 or hang
+        // on a hidden Windows Security publisher prompt during headless `vdd-ctl up`.
+        let cat_path = vdd_dir.join("mttvdd.cat");
+        let dll_path = vdd_dir.join("MttVDD.dll");
+        let mut trusted_ok = false;
+        for candidate in [&cat_path, &dll_path] {
+            if candidate.exists() {
+                match ensure_authenticode_signer_trusted(candidate, true) {
+                    Ok((thumb, added)) => {
+                        setup_log(
+                            install_dir,
+                            &format!(
+                                "MttVDD TrustedPublisher ok file={} thumb={} added={}",
+                                candidate.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                                thumb,
+                                added
+                            ),
+                        );
+                        trusted_ok = true;
+                        break;
+                    }
+                    Err(e) => {
+                        setup_log(
+                            install_dir,
+                            &format!(
+                                "MttVDD TrustedPublisher WARN file={}: {e}",
+                                candidate.display()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        let inf_s = inf_path.to_string_lossy().to_string();
+        let run_pnputil = || -> (bool, i32, String) {
+            match silent_cmd("pnputil.exe").args(["/add-driver", &inf_s]).output() {
+                Ok(out) => {
+                    let code = out.status.code().unwrap_or(-1);
+                    // 0 = added, 259 (ERROR_NO_MORE_ITEMS) = identical package already staged.
+                    let ok = out.status.success() || code == 259;
+                    let text = format!(
+                        "{} {}",
+                        String::from_utf8_lossy(&out.stdout).trim(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                    (ok, code, text.chars().take(240).collect())
+                }
+                Err(e) => (false, -1, e.to_string()),
+            }
+        };
+
+        let (mut ok, mut code, mut msg) = run_pnputil();
+        if !ok && !trusted_ok && dll_path.exists() {
+            if let Ok((thumb, added)) = ensure_authenticode_signer_trusted(&dll_path, true) {
+                setup_log(
+                    install_dir,
+                    &format!("MttVDD fallback DLL trust ok thumb={thumb} added={added} -> retrying pnputil"),
+                );
+                (ok, code, msg) = run_pnputil();
+            }
+        }
+        setup_log(
+            install_dir,
+            &format!("pnputil /add-driver MttVDD.inf ok={ok} code={code} detail={msg}"),
+        );
+    }
+
     fn run_with_progress(
         program: &Path,
         args: &[&str],
@@ -1186,16 +1636,11 @@ mod win {
             );
         }
 
-        // 3. Stage SignPath-signed 64-bit MttVDD driver into Windows Driver Store ONLY, and register the
+        // 3. Trust verified SignPath signer in LocalMachine\TrustedPublisher, stage 64-bit MttVDD
+        //    driver into Windows Driver Store (verifying pnputil exit code), and register the
         //    zero-RAM on-demand LocalSystem PnP helper service `iShineVddSync` so non-elevated iShine.exe
         //    can attach/detach Root\MttVDD cleanly when toggling "Always use virtual display" with zero UAC popup.
-        let inf_path = vdd_dir.join("MttVDD.inf");
-        if inf_path.exists() {
-            let _ = run_ok(
-                "pnputil.exe",
-                &["/add-driver", &inf_path.to_string_lossy()],
-            );
-        }
+        stage_mttvdd_driver(install_dir, &vdd_dir);
         let vdd_ctl = install_dir.join("engine").join("vdd-ctl.exe");
         if vdd_ctl.exists() {
             let vdd_svc_bin = format!("\"{}\" --service", vdd_ctl.display());
@@ -1983,5 +2428,36 @@ mod tests {
         assert!(!fs::metadata(&ro_file).unwrap().permissions().readonly());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verifies_mttvdd_catalog_signer_and_rejects_unsigned_file() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .expect("repo root");
+        let cat = repo_root.join(r"vendor\vdd\VirtualDisplayDriver\mttvdd.cat");
+        let dll = repo_root.join(r"vendor\vdd\VirtualDisplayDriver\MttVDD.dll");
+        if cat.exists() {
+            let (thumb, added) = win::ensure_authenticode_signer_trusted(&cat, false)
+                .expect("mttvdd.cat must pass WinVerifyTrust and yield SignPath thumbprint");
+            assert_eq!(thumb, "3CF8CF26D8BA266C3A483AB7D26D4A818E317D76");
+            assert!(!added);
+        }
+        if dll.exists() {
+            let (thumb, added) = win::ensure_authenticode_signer_trusted(&dll, false)
+                .expect("MttVDD.dll must pass WinVerifyTrust and yield SignPath thumbprint");
+            assert_eq!(thumb, "3CF8CF26D8BA266C3A483AB7D26D4A818E317D76");
+            assert!(!added);
+        }
+
+        // Fail-closed: an unsigned file must be rejected.
+        let tmp = std::env::temp_dir().join(format!("irpk-unsigned-{}.cat", std::process::id()));
+        fs::write(&tmp, b"NOT_A_VALID_SIGNED_CATALOG").unwrap();
+        let err = win::ensure_authenticode_signer_trusted(&tmp, false);
+        let _ = fs::remove_file(&tmp);
+        assert!(err.is_err(), "unsigned file must fail Authenticode verification");
     }
 }
