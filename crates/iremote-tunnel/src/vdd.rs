@@ -197,18 +197,42 @@ pub fn has_usable_capture_display() -> bool {
     active_display_path_count() > 0 && dxgi_attached_output_count_for_adapter(target.as_deref()) > 0
 }
 
-/// True when a streaming session is currently active (`stream_active.flag` present or Sunshine reports
-/// a non-zero `<currentgame>`). Used to avoid restarting `iShineEngine` mid-stream on config save.
+/// Pure state classifier distinguishing a live stream from stale crash/reboot leftovers.
+pub(crate) fn is_live_stream_state(
+    engine_running: bool,
+    sunshine_idle: Option<bool>,
+    has_snap: bool,
+    has_flag: bool,
+) -> bool {
+    if !engine_running {
+        return false;
+    }
+    match sunshine_idle {
+        Some(false) => true,
+        Some(true) => false,
+        None => has_snap || has_flag,
+    }
+}
+
+/// True when a streaming session is currently active (`ishine-host.exe` alive AND Sunshine reports
+/// a non-zero `<currentgame>`, or `stream_active.flag` exists while `/serverinfo` is momentarily busy).
+/// Stale flags left over after a crash/reboot when `ishine-host.exe` is NOT running always return `false`.
 pub fn is_stream_active_blocking() -> bool {
     #[cfg(target_os = "windows")]
     {
-        let active_flag = sunshine::find_engine_dir()
-            .join("config")
-            .join("stream_active.flag");
-        if active_flag.exists() {
-            return true;
+        let engine_running = sunshine::is_sunshine_running();
+        if !engine_running {
+            return false;
         }
-        matches!(is_sunshine_session_idle_blocking(), Some(false))
+        let cfg_dir = sunshine::find_engine_dir().join("config");
+        let has_flag = cfg_dir.join("stream_active.flag").exists();
+        let has_snap = cfg_dir.join("display_snapshot.bin").exists();
+        is_live_stream_state(
+            engine_running,
+            is_sunshine_session_idle_blocking(),
+            has_snap,
+            has_flag,
+        )
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -425,17 +449,28 @@ pub fn prewarm_vdd_if_headless_blocking() -> bool {
     }
 }
 
-/// Safely remove any idle/pre-warmed `Root\MttVDD` devnode when no live stream is active.
+/// Safely remove any idle/pre-warmed/orphaned `Root\MttVDD` devnode when no live stream is active.
 /// Works even when `iShine.exe` runs non-elevated by delegating PnP removal to `iShineVddSync`.
+/// When `ishine-host.exe` is NOT running (post-reboot/crash), stale `display_snapshot.bin` /
+/// `stream_active.flag` on disk do NOT block PnP detachment.
 pub fn cleanup_idle_vdd_blocking() {
     #[cfg(target_os = "windows")]
     {
         let cfg_dir = sunshine::find_engine_dir().join("config");
         let _ = std::fs::remove_file(cfg_dir.join("vdd_prewarm.req"));
-        if cfg_dir.join("display_snapshot.bin").exists()
-            || cfg_dir.join("stream_active.flag").exists()
-        {
+        let engine_running = sunshine::is_sunshine_running();
+        let has_snap = cfg_dir.join("display_snapshot.bin").exists();
+        let has_flag = cfg_dir.join("stream_active.flag").exists();
+        let idle = if engine_running {
+            is_sunshine_session_idle_blocking()
+        } else {
+            None
+        };
+        if is_live_stream_state(engine_running, idle, has_snap, has_flag) {
             return;
+        }
+        if !engine_running && has_flag {
+            let _ = std::fs::remove_file(cfg_dir.join("stream_active.flag"));
         }
         if is_vdd_sync_service_installed() {
             let _ = trigger_vdd_sync_service();
@@ -747,11 +782,11 @@ pub async fn apply_virtual_display_config_with_gpu(
     }
 
     // VDD is strictly transactional on stream connect/disconnect (`vdd-ctl up` / `vdd-ctl down`):
-    // while idle (no active stream snapshot or stream_active.flag), ensure no stale `Root\MttVDD`
-    // devnode remains attached.
-    let cfg_dir = sunshine::find_engine_dir().join("config");
-    let stream_live = cfg_dir.join("display_snapshot.bin").exists()
-        || cfg_dir.join("stream_active.flag").exists();
+    // while no live stream is active (ignoring stale crash/reboot files when engine is stopped),
+    // ensure no stale `Root\MttVDD` devnode remains attached.
+    let stream_live = tokio::task::spawn_blocking(is_stream_active_blocking)
+        .await
+        .unwrap_or(false);
     if !stream_live {
         let _ = tokio::task::spawn_blocking(cleanup_idle_vdd_blocking).await;
     }
@@ -889,5 +924,20 @@ mod tests {
         let _usable = has_usable_capture_display();
         #[cfg(target_os = "windows")]
         wait_for_vdd_ctl_idle_blocking(0);
+    }
+
+    #[test]
+    fn live_stream_state_ignores_stale_files_when_engine_stopped() {
+        // Post-reboot/crash: engine stopped -> stale snapshot/flag are NOT a live stream.
+        assert!(!is_live_stream_state(false, None, true, true));
+        assert!(!is_live_stream_state(false, Some(false), true, true));
+        // Engine alive and Sunshine reports active game -> live stream.
+        assert!(is_live_stream_state(true, Some(false), false, false));
+        // Engine alive and Sunshine explicitly reports currentgame=0 -> idle even if stale file exists.
+        assert!(!is_live_stream_state(true, Some(true), true, true));
+        // Engine alive and /serverinfo momentarily unreachable -> respect active flag/snapshot.
+        assert!(is_live_stream_state(true, None, true, false));
+        assert!(is_live_stream_state(true, None, false, true));
+        assert!(!is_live_stream_state(true, None, false, false));
     }
 }

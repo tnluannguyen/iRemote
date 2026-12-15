@@ -2657,15 +2657,31 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 let st = app_handle.state::<SharedState>();
                 *st.tray_handles.lock().await = Some(handles);
-                // 1. Crash/power-loss recovery: restore any stale physical display snapshot cleanly in the
-                //    interactive session; authoritative PnP sync + Always-VDD apply runs right below in step 2.
-                tokio::task::spawn_blocking(|| vdd::run_vdd_ctl("restore-display")).await.ok();
-                // 2. Sync clean apps.json + headless sunshine.conf + vdd_policy.json + deduplicate paired certs.
-                // Capture running state & conf_before BEFORE writing so first boot never triggers a double restart.
+                // 1. Capture running state BEFORE recovery/sync so cold boot never triggers a double restart
+                //    and reopening iShine.exe mid-stream never disturbs an active stream.
                 let was_running_before_sync =
                     tokio::task::spawn_blocking(sunshine::is_sunshine_running)
                         .await
                         .unwrap_or(false);
+                // 1b. Crash/reboot recovery (Tầng 2 — E-HOST-04): detach any orphaned Root\MttVDD FIRST
+                //     via LocalSystem `iShineVddSync`, THEN run `restore-display` in Session 1 so stale
+                //     previous-boot LUID snapshots fall back cleanly to CCD DB/EXTEND and get deleted.
+                let should_recover = if !was_running_before_sync {
+                    true
+                } else {
+                    !tokio::task::spawn_blocking(vdd::is_stream_active_blocking)
+                        .await
+                        .unwrap_or(true)
+                };
+                if should_recover {
+                    tokio::task::spawn_blocking(|| {
+                        vdd::cleanup_idle_vdd_blocking();
+                        vdd::run_vdd_ctl("restore-display");
+                    })
+                    .await
+                    .ok();
+                }
+                // 2. Sync clean apps.json + headless sunshine.conf + vdd_policy.json + deduplicate paired certs.
                 let conf_path = sunshine::find_sunshine_conf_path();
                 let conf_before = boot_conf_before;
                 let cur_prefs = st.prefs.read().await.clone();

@@ -15,8 +15,9 @@ use anyhow::{bail, Context, Result};
 use iremote_proto::{
     decode_tcp_open_header, encode_tcp_open_header, encode_udp_datagrams, AdminRpcRequest,
     AdminRpcResponse, SignedSessionGrant, UdpReassembler, ALPN_SUNSHINE_MUX,
-    CURSOR_MODE_LOCAL, CURSOR_MODE_VIDEO, STREAM_TYPE_ADMIN_RPC, STREAM_TYPE_AUTH,
-    STREAM_TYPE_CLIPBOARD, STREAM_TYPE_CURSOR, STREAM_TYPE_FILE_TRANSFER, STREAM_TYPE_TCP_FWD,
+    CURSOR_MODE_LOCAL, CURSOR_MODE_VIDEO, HEARTBEAT_PING_BYTE, HEARTBEAT_PONG_BYTE,
+    STREAM_TYPE_ADMIN_RPC, STREAM_TYPE_AUTH, STREAM_TYPE_CLIPBOARD, STREAM_TYPE_CURSOR,
+    STREAM_TYPE_FILE_TRANSFER, STREAM_TYPE_HEARTBEAT, STREAM_TYPE_TCP_FWD,
 };
 use iroh::endpoint::{presets, Connection, QuicTransportConfig, VarInt};
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey};
@@ -36,6 +37,10 @@ const MAX_AUTH_FRAME_BYTES: usize = 8192;
 const MAX_RPC_FRAME_BYTES: usize = 512 * 1024;
 const DEFAULT_FALLBACK_DGRAM_MTU: usize = 1150;
 const QUIC_DGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
+const QUIC_MAX_IDLE_TIMEOUT_MS: u32 = 10_000;
+const HEARTBEAT_PING_INTERVAL: Duration = Duration::from_secs(3);
+const HEARTBEAT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Windows raises WSAECONNRESET (10054) on UDP sockets whenever the local peer (Sunshine/Moonlight)
 /// closes a session and ICMP Port Unreachable bounces back. Never abort the UDP forwarder loop on it.
@@ -93,7 +98,10 @@ pub async fn bind_endpoint(
     let standalone_local = trimmed_relay.is_empty();
 
     let transport_cfg = QuicTransportConfig::builder()
-        .keep_alive_interval(Duration::from_secs(5))
+        .keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL)
+        .max_idle_timeout(Some(VarInt::from_u32(QUIC_MAX_IDLE_TIMEOUT_MS).into()))
+        .default_path_keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL)
+        .default_path_max_idle_timeout(Duration::from_millis(QUIC_MAX_IDLE_TIMEOUT_MS as u64))
         .datagram_receive_buffer_size(Some(QUIC_DGRAM_BUFFER_BYTES))
         .datagram_send_buffer_size(QUIC_DGRAM_BUFFER_BYTES)
         .stream_receive_window(VarInt::from_u32(32 * 1024 * 1024))
@@ -179,6 +187,143 @@ impl Drop for ActiveSessionGuard {
     }
 }
 
+/// Decide whether a finished host QUIC connection should arm the disconnect safety net.
+/// Returns `Some((ended_gen, prewarm_only))`:
+/// - Any connection that passed `STREAM_TYPE_AUTH` (`authed_gen > 0`) ALWAYS arms the full safety net
+///   (covers QUIC P2P/Relay, Direct LAN/Mesh sidecar, legacy clients without heartbeat, and `Err` exits).
+/// - Pre-auth failures only arm `prewarm_only` cleanup if `Root\MttVDD` was pre-warmed.
+fn classify_host_disconnect_cleanup(
+    authed_gen: u64,
+    prewarmed: bool,
+    fallback_gen: u64,
+) -> Option<(u64, bool)> {
+    if authed_gen > 0 {
+        Some((authed_gen, false))
+    } else if prewarmed {
+        Some((fallback_gen, true))
+    } else {
+        None
+    }
+}
+
+async fn run_host_heartbeat_stream(
+    conn: Connection,
+    mut send: iroh::endpoint::SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+    remote_id: String,
+    liveness_timeout: Duration,
+) {
+    let mut ping = [0u8; 1];
+    loop {
+        match tokio::time::timeout(liveness_timeout, recv.read_exact(&mut ping)).await {
+            Ok(Ok(())) => {
+                if ping[0] != HEARTBEAT_PING_BYTE {
+                    debug!("host heartbeat ignored unexpected byte 0x{:02x} from {remote_id}", ping[0]);
+                    continue;
+                }
+                if tokio::time::timeout(
+                    Duration::from_secs(3),
+                    send.write_all(&[HEARTBEAT_PONG_BYTE]),
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(Err(_)) => {
+                // Stream closed cleanly or connection already closed.
+                break;
+            }
+            Err(_) => {
+                warn!(
+                    "host heartbeat liveness timeout ({:?}) for {remote_id} -> closing dead QUIC connection",
+                    liveness_timeout
+                );
+                conn.close(1u32.into(), b"heartbeat timeout");
+                break;
+            }
+        }
+    }
+    let _ = send.finish();
+}
+
+async fn run_client_heartbeat_loop(
+    conn: Connection,
+    mut shutdown_rx: watch::Receiver<bool>,
+    ping_interval: Duration,
+    liveness_timeout: Duration,
+) {
+    let Ok((mut send, mut recv)) = conn.open_bi().await else {
+        return;
+    };
+    if send.write_all(&[STREAM_TYPE_HEARTBEAT]).await.is_err() {
+        return;
+    }
+
+    let mut received_any_pong = false;
+    let mut pong = [0u8; 1];
+    loop {
+        if *shutdown_rx.borrow() || conn.close_reason().is_some() {
+            break;
+        }
+        if send.write_all(&[HEARTBEAT_PING_BYTE]).await.is_err() {
+            if received_any_pong && conn.close_reason().is_none() {
+                warn!("client heartbeat write failed -> closing dead QUIC connection");
+                conn.close(1u32.into(), b"heartbeat write failed");
+            }
+            break;
+        }
+        let read_res = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = tokio::time::timeout(liveness_timeout, recv.read_exact(&mut pong)) => res,
+        };
+        match read_res {
+            Ok(Ok(())) if pong[0] == HEARTBEAT_PONG_BYTE => {
+                received_any_pong = true;
+            }
+            Ok(Ok(_)) => {
+                received_any_pong = true;
+            }
+            Ok(Err(_)) => {
+                // Backward compatibility: older Hosts (<=v0.0.8) drop unknown stream tag 0x06 immediately
+                // without closing the QUIC connection. If we never got a single pong and QUIC is still open,
+                // exit the heartbeat task quietly instead of tearing down a healthy legacy session.
+                if !received_any_pong && conn.close_reason().is_none() {
+                    debug!("host closed STREAM_TYPE_HEARTBEAT before first pong (legacy host) -> disabling app heartbeat");
+                } else if conn.close_reason().is_none() {
+                    warn!("client heartbeat stream dropped -> closing dead QUIC connection");
+                    conn.close(1u32.into(), b"heartbeat stream closed");
+                }
+                break;
+            }
+            Err(_) => {
+                warn!(
+                    "client heartbeat timeout ({:?}) -> closing dead QUIC connection",
+                    liveness_timeout
+                );
+                conn.close(1u32.into(), b"heartbeat timeout");
+                break;
+            }
+        }
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = conn.closed() => break,
+            _ = tokio::time::sleep(ping_interval) => {}
+        }
+    }
+    let _ = send.finish();
+}
+
 pub async fn run_host_server(
     endpoint: Endpoint,
     cfg: HostTunnelConfig,
@@ -223,34 +368,28 @@ pub async fn run_host_server(
                             let creds_for_cleanup = conn_cfg.sunshine_creds.clone();
                             let target_host = conn_cfg.target_host.clone();
                             let prewarmed_display = Arc::new(AtomicBool::new(false));
-                            let ended_stream_gen = match handle_host_connection(
+                            let authed_gen = Arc::new(AtomicU64::new(0));
+                            if let Err(err) = handle_host_connection(
                                 conn,
                                 conn_cfg,
                                 Arc::clone(&active_c),
                                 Arc::clone(&gen_c),
                                 prewarm_c,
                                 Arc::clone(&prewarmed_display),
+                                Arc::clone(&authed_gen),
                             )
                             .await
                             {
-                                Ok((true, ended_gen)) => Some((ended_gen, false)),
-                                Ok((false, ended_gen)) if prewarmed_display.load(Ordering::Acquire) => {
-                                    Some((ended_gen, true))
-                                }
-                                Ok((false, _)) => None,
-                                Err(err) => {
-                                    warn!("host session with {remote_id} ended: {err:#}");
-                                    if prewarmed_display.load(Ordering::Acquire) {
-                                        Some((gen_c.load(Ordering::Acquire), true))
-                                    } else {
-                                        None
-                                    }
-                                }
-                            };
-                            // Safety net: ONLY if an authenticated connection that actually carried
-                            // stream traffic (or pre-warmed Root\MttVDD before handshake failure) ended
-                            // abruptly without /cancel — AND no new session has connected — close active
-                            // Sunshine app or clean up idle Root\MttVDD.
+                                warn!("host session with {remote_id} ended: {err:#}");
+                            }
+                            let ended_stream_gen = classify_host_disconnect_cleanup(
+                                authed_gen.load(Ordering::Acquire),
+                                prewarmed_display.load(Ordering::Acquire),
+                                gen_c.load(Ordering::Acquire),
+                            );
+                            // Safety net: whenever ANY authenticated session (QUIC P2P/Relay OR Direct LAN/Mesh
+                            // sidecar) or pre-warmed handshake ends abruptly without /cancel — AND no newer session
+                            // is active — close any orphaned Sunshine app or detach idle Root\MttVDD.
                             if let Some((ended_gen, prewarm_only)) = ended_stream_gen {
                                 tokio::spawn(async move {
                                     tokio::time::sleep(Duration::from_millis(if prewarm_only {
@@ -287,18 +426,52 @@ pub async fn run_host_server(
                                     {
                                         return;
                                     }
-                                    if let Some(xml) = serverinfo {
-                                        if !xml.contains("<currentgame>0</currentgame>")
-                                            && xml.contains("<currentgame>")
+                                    match serverinfo {
+                                        Some(xml)
+                                            if !xml.contains("<currentgame>0</currentgame>")
+                                                && xml.contains("<currentgame>") =>
                                         {
                                             let creds = creds_for_cleanup.read().await.clone();
-                                            if let Ok(adm) = SunshineAdminClient::new(creds) {
-                                                let _ = adm.close_app().await;
+                                            let close_res = match SunshineAdminClient::new(creds) {
+                                                Ok(adm) => adm.close_app().await,
+                                                Err(e) => Err(e),
+                                            };
+                                            match close_res {
+                                                Ok(()) => {
+                                                    info!(
+                                                        "safety net closed orphaned Sunshine session after abrupt disconnect (gen={ended_gen})"
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    warn!(
+                                                        "safety net close_app failed (gen={ended_gen}): {err:#} -> falling back to safe VDD cleanup/display restore"
+                                                    );
+                                                    if active_c.load(Ordering::Acquire) == 0
+                                                        && gen_c.load(Ordering::Acquire) == ended_gen
+                                                    {
+                                                        let _ = tokio::task::spawn_blocking(|| {
+                                                            vdd::cleanup_idle_vdd_blocking();
+                                                            vdd::run_vdd_ctl("restore-display");
+                                                        })
+                                                        .await;
+                                                    }
+                                                }
                                             }
-                                        } else {
+                                        }
+                                        Some(_) => {
                                             let _ = tokio::task::spawn_blocking(
                                                 vdd::cleanup_idle_vdd_blocking,
                                             )
+                                            .await;
+                                        }
+                                        None => {
+                                            warn!(
+                                                "safety net could not reach local Sunshine /serverinfo (gen={ended_gen}) -> running safe VDD cleanup/display restore"
+                                            );
+                                            let _ = tokio::task::spawn_blocking(|| {
+                                                vdd::cleanup_idle_vdd_blocking();
+                                                vdd::run_vdd_ctl("restore-display");
+                                            })
                                             .await;
                                         }
                                     }
@@ -323,7 +496,8 @@ async fn handle_host_connection(
     session_gen: Arc<AtomicU64>,
     vdd_prewarm_lock: Arc<tokio::sync::Mutex<()>>,
     prewarmed_display: Arc<AtomicBool>,
-) -> Result<(bool, u64)> {
+    authed_gen: Arc<AtomicU64>,
+) -> Result<()> {
     let remote_id = conn.remote_id().to_string();
 
     // 1. Authenticate incoming peer on the very first bidirectional stream (bounded end-to-end by 10s timeout).
@@ -365,11 +539,11 @@ async fn handle_host_connection(
     // Increment generation & active session counter immediately after grant verification so any
     // previous session's 2.2s disconnect cleanup timer aborts before we synchronize / pre-warm VDD.
     let my_gen = session_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    authed_gen.store(my_gen, Ordering::Release);
     active_authed.fetch_add(1, Ordering::AcqRel);
     let _active_guard = ActiveSessionGuard {
         counter: active_authed,
     };
-    let carried_stream_traffic = Arc::new(AtomicBool::new(false));
 
     // Synchronize past any in-flight previous `vdd-ctl down` teardown and pre-warm Root\MttVDD
     // when no usable DXGI output is present — BEFORE replying auth-OK (0x01) to the client.
@@ -457,13 +631,11 @@ async fn handle_host_connection(
     }
 
     let udp_rx_conn = conn.clone();
-    let udp_traffic_flag = Arc::clone(&carried_stream_traffic);
     let udp_rx_task = tokio::spawn(async move {
         let mut reassembler = UdpReassembler::new(128);
         while let Ok(dgram) = udp_rx_conn.read_datagram().await {
             match reassembler.feed(dgram) {
                 Ok(Some((port, payload))) => {
-                    udp_traffic_flag.store(true, Ordering::Release);
                     if let Some((sock, target_addr)) = udp_sockets.get(&port) {
                         if let Err(err) = sock.send_to(&payload, *target_addr).await {
                             debug!("local udp send_to sunshine {target_addr} failed: {err}");
@@ -497,7 +669,7 @@ async fn handle_host_connection(
         let stream_hub = Arc::clone(&file_hub);
         let watcher_slot = file_watcher_handle.clone();
         let conn_c = conn.clone();
-        let traffic_flag = Arc::clone(&carried_stream_traffic);
+        let peer_id = remote_id.clone();
         let prewarm_flag = Arc::clone(&prewarmed_display);
         let prewarm_lock = Arc::clone(&vdd_prewarm_lock);
         tokio::spawn(async move {
@@ -522,7 +694,6 @@ async fn handle_host_connection(
                         warn!("blocked TCP forward request to non-allowlisted port {port}");
                         return;
                     }
-                    traffic_flag.store(true, Ordering::Release);
                     // Belt-and-suspenders guard for QUIC Relay/P2P: if display disappeared
                     // between auth and HTTPS control traffic (47984: /launch, /resume),
                     // pre-warm Root\MttVDD before Sunshine probes encoders.
@@ -584,6 +755,16 @@ async fn handle_host_connection(
                 STREAM_TYPE_CURSOR => {
                     cursor::run_host_cursor_stream(send, recv).await;
                 }
+                STREAM_TYPE_HEARTBEAT => {
+                    run_host_heartbeat_stream(
+                        conn_c,
+                        send,
+                        recv,
+                        peer_id,
+                        HEARTBEAT_LIVENESS_TIMEOUT,
+                    )
+                    .await;
+                }
                 other => {
                     warn!("ignored unknown stream tag 0x{other:02x}");
                 }
@@ -600,11 +781,7 @@ async fn handle_host_connection(
     for t in udp_tasks {
         t.abort();
     }
-    Ok((
-        carried_stream_traffic.load(Ordering::Acquire)
-            || prewarmed_display.load(Ordering::Acquire),
-        my_gen,
-    ))
+    Ok(())
 }
 
 async fn handle_admin_rpc_stream(
@@ -1081,6 +1258,21 @@ pub async fn start_client_tunnel(
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let mut tasks = Vec::new();
 
+    // 2b. Bidirectional peer-liveness heartbeat over QUIC stream 0x06 (detects dead peers in <=10s).
+    {
+        let hb_conn = conn.clone();
+        let hb_shutdown = shutdown_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            run_client_heartbeat_loop(
+                hb_conn,
+                hb_shutdown,
+                HEARTBEAT_PING_INTERVAL,
+                HEARTBEAT_LIVENESS_TIMEOUT,
+            )
+            .await;
+        }));
+    }
+
     // 3. Optional bidirectional text + pull-on-paste file clipboard sync over QUIC streams 0x03 & 0x04.
     let enable_clip = cfg.enable_clipboard_sync;
     let client_file_hub = spawn_clipboard_and_file_tasks(
@@ -1279,6 +1471,19 @@ pub async fn start_control_sidecar_channel(
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let mut sidecar_tasks = Vec::new();
+    {
+        let hb_conn = conn.clone();
+        let hb_shutdown = shutdown_rx.clone();
+        sidecar_tasks.push(tokio::spawn(async move {
+            run_client_heartbeat_loop(
+                hb_conn,
+                hb_shutdown,
+                HEARTBEAT_PING_INTERVAL,
+                HEARTBEAT_LIVENESS_TIMEOUT,
+            )
+            .await;
+        }));
+    }
     let sidecar_file_hub = spawn_clipboard_and_file_tasks(
         &conn,
         enable_clipboard_sync,
@@ -1488,5 +1693,95 @@ mod cursor_sync_tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), client_task).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), host_task).await;
         host_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn heartbeat_exchanges_pong_and_closes_on_timeout() {
+        let (tunnel, host_conn, host_ep) = loopback_quic_pair().await;
+
+        let host_conn_c = host_conn.clone();
+        let host_task = tokio::spawn(async move {
+            let (send, mut recv) = host_conn_c.accept_bi().await.expect("accept heartbeat stream");
+            let mut tag = [0u8; 1];
+            recv.read_exact(&mut tag).await.expect("read tag");
+            assert_eq!(tag[0], STREAM_TYPE_HEARTBEAT);
+            run_host_heartbeat_stream(
+                host_conn_c,
+                send,
+                recv,
+                "test-client".to_string(),
+                Duration::from_millis(350),
+            )
+            .await;
+        });
+
+        let (mut send, mut recv) = tunnel.conn.open_bi().await.expect("open heartbeat stream");
+        send.write_all(&[STREAM_TYPE_HEARTBEAT, HEARTBEAT_PING_BYTE])
+            .await
+            .expect("send tag + ping");
+        let mut pong = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(2), recv.read_exact(&mut pong))
+            .await
+            .expect("pong timeout")
+            .expect("pong read");
+        assert_eq!(pong[0], HEARTBEAT_PONG_BYTE);
+
+        // Stop sending pings -> host must close the QUIC connection promptly past liveness timeout.
+        tokio::time::timeout(Duration::from_secs(2), tunnel.conn.closed())
+            .await
+            .expect("expected host heartbeat timeout to close connection");
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+        tunnel.endpoint.close().await;
+        host_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn heartbeat_legacy_host_dropping_stream_keeps_connection_alive() {
+        let (tunnel, host_conn, host_ep) = loopback_quic_pair().await;
+
+        // Simulate legacy <=v0.0.8 host: drops unknown 0x06 stream immediately without closing conn.
+        let host_task = tokio::spawn(async move {
+            let (send, mut recv) = host_conn.accept_bi().await.expect("accept heartbeat stream");
+            let mut tag = [0u8; 1];
+            let _ = recv.read_exact(&mut tag).await;
+            assert_eq!(tag[0], STREAM_TYPE_HEARTBEAT);
+            drop(send);
+            drop(recv);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            host_conn
+        });
+
+        let (_tx, rx) = watch::channel(false);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_client_heartbeat_loop(
+                tunnel.conn.clone(),
+                rx,
+                Duration::from_millis(100),
+                Duration::from_millis(300),
+            ),
+        )
+        .await
+        .expect("legacy heartbeat fallback should return immediately");
+        assert!(
+            tunnel.conn.close_reason().is_none(),
+            "legacy host dropping 0x06 stream must NOT close healthy QUIC connection"
+        );
+
+        let _host_conn = host_task.await.expect("host task");
+        tunnel.disconnect().await;
+        host_ep.close().await;
+    }
+
+    #[test]
+    fn disconnect_cleanup_covers_direct_sidecar_and_error_paths() {
+        // Direct LAN/Mesh sidecar (authed_gen > 0) ALWAYS arms full safety net even without prewarm.
+        assert_eq!(classify_host_disconnect_cleanup(7, false, 7), Some((7, false)));
+        // Post-auth error exit still preserves its exact authed_gen even if global gen advanced.
+        assert_eq!(classify_host_disconnect_cleanup(7, true, 8), Some((7, false)));
+        // Pre-auth failure with prewarmed VDD only runs prewarm cleanup.
+        assert_eq!(classify_host_disconnect_cleanup(0, true, 5), Some((5, true)));
+        // Pre-auth failure without prewarm skips cleanup entirely.
+        assert_eq!(classify_host_disconnect_cleanup(0, false, 5), None);
     }
 }

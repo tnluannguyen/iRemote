@@ -24,6 +24,11 @@ pub const STREAM_TYPE_ADMIN_RPC: u8 = 0x02;
 pub const STREAM_TYPE_CLIPBOARD: u8 = 0x03;
 pub const STREAM_TYPE_FILE_TRANSFER: u8 = 0x04;
 pub const STREAM_TYPE_CURSOR: u8 = 0x05;
+pub const STREAM_TYPE_HEARTBEAT: u8 = 0x06;
+
+/// 1-byte liveness frames exchanged over `STREAM_TYPE_HEARTBEAT (0x06)`.
+pub const HEARTBEAT_PING_BYTE: u8 = 0x01;
+pub const HEARTBEAT_PONG_BYTE: u8 = 0x02;
 
 /// Host -> Client cursor shape IDs carried on `STREAM_TYPE_CURSOR` (1 byte per update).
 pub const CURSOR_SHAPE_HIDDEN: u8 = 0;
@@ -1109,5 +1114,22 @@ mod error_format_tests {
 
         let valid_hex = "0123456789abcdef0123456789abcdef";
         assert_eq!(ensure_verify_secret_hex(valid_hex), valid_hex);
+    }
+
+    #[test]
+    fn heartbeat_stream_tag_is_unique_and_distinct() {
+        let tags = [
+            STREAM_TYPE_AUTH,
+            STREAM_TYPE_TCP_FWD,
+            STREAM_TYPE_ADMIN_RPC,
+            STREAM_TYPE_CLIPBOARD,
+            STREAM_TYPE_FILE_TRANSFER,
+            STREAM_TYPE_CURSOR,
+            STREAM_TYPE_HEARTBEAT,
+        ];
+        assert_eq!(STREAM_TYPE_HEARTBEAT, 0x06);
+        assert_ne!(HEARTBEAT_PING_BYTE, HEARTBEAT_PONG_BYTE);
+        let uniq: std::collections::HashSet<u8> = tags.into_iter().collect();
+        assert_eq!(uniq.len(), tags.len());
     }
 }

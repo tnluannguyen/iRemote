@@ -1364,13 +1364,26 @@ impl SunshineAdminClient {
     pub async fn close_app(&self) -> Result<()> {
         self.ensure_configured()?;
         let url = format!("{}/api/apps/close", self.creds.resolved_url());
-        let resp = self
+        let mut resp = self
             .http
             .post(&url)
             .basic_auth(&self.creds.username, Some(&self.creds.password))
             .send()
             .await
             .context("unable to reach local Sunshine /api/apps/close")?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            tracing::warn!("close_app: Sunshine returned 401 unauthorized -> attempting credential resync");
+            if !self.ensure_auth_synced().await {
+                bail!("Sunshine POST /api/apps/close returned 401 unauthorized and credential resync failed");
+            }
+            resp = self
+                .http
+                .post(&url)
+                .basic_auth(&self.creds.username, Some(&self.creds.password))
+                .send()
+                .await
+                .context("unable to reach local Sunshine /api/apps/close after auth resync")?;
+        }
         if !resp.status().is_success() {
             bail!("Sunshine POST /api/apps/close failed ({})", resp.status());
         }

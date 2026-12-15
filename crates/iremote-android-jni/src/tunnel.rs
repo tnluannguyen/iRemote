@@ -4,7 +4,8 @@ use anyhow::{bail, Context, Result};
 use iremote_proto::{
     encode_tcp_open_header, encode_udp_datagrams, AdminRpcRequest, AdminRpcResponse,
     ClipboardSyncMessage, SignedSessionGrant, UdpReassembler, ALPN_SUNSHINE_MUX,
-    STREAM_TYPE_ADMIN_RPC, STREAM_TYPE_AUTH, STREAM_TYPE_CLIPBOARD,
+    HEARTBEAT_PING_BYTE, HEARTBEAT_PONG_BYTE, STREAM_TYPE_ADMIN_RPC, STREAM_TYPE_AUTH,
+    STREAM_TYPE_CLIPBOARD, STREAM_TYPE_HEARTBEAT,
 };
 use iroh::endpoint::{presets, Connection, QuicTransportConfig, VarInt};
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey};
@@ -23,6 +24,10 @@ const MAX_RPC_FRAME_BYTES: usize = 512 * 1024;
 const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 const DEFAULT_FALLBACK_DGRAM_MTU: usize = 1150;
 const QUIC_DGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
+const QUIC_MAX_IDLE_TIMEOUT_MS: u32 = 10_000;
+const HEARTBEAT_PING_INTERVAL: Duration = Duration::from_secs(3);
+const HEARTBEAT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub type ClipboardRxCallback = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -86,7 +91,10 @@ pub async fn bind_endpoint(
     let standalone_local = trimmed_relay.is_empty();
 
     let transport_cfg = QuicTransportConfig::builder()
-        .keep_alive_interval(Duration::from_secs(5))
+        .keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL)
+        .max_idle_timeout(Some(VarInt::from_u32(QUIC_MAX_IDLE_TIMEOUT_MS).into()))
+        .default_path_keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL)
+        .default_path_max_idle_timeout(Duration::from_millis(QUIC_MAX_IDLE_TIMEOUT_MS as u64))
         .datagram_receive_buffer_size(Some(QUIC_DGRAM_BUFFER_BYTES))
         .datagram_send_buffer_size(QUIC_DGRAM_BUFFER_BYTES)
         .stream_receive_window(VarInt::from_u32(16 * 1024 * 1024))
@@ -369,6 +377,71 @@ fn spawn_clipboard_channel(
     outbound_tx
 }
 
+fn spawn_heartbeat_channel(
+    conn: Connection,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Ok((mut send, mut recv)) = conn.open_bi().await else {
+            return;
+        };
+        if send.write_all(&[STREAM_TYPE_HEARTBEAT]).await.is_err() {
+            return;
+        }
+        let mut received_any_pong = false;
+        let mut pong = [0u8; 1];
+        loop {
+            if *shutdown_rx.borrow() || conn.close_reason().is_some() {
+                break;
+            }
+            if send.write_all(&[HEARTBEAT_PING_BYTE]).await.is_err() {
+                if received_any_pong && conn.close_reason().is_none() {
+                    conn.close(1u32.into(), b"heartbeat write failed");
+                }
+                break;
+            }
+            let read_res = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = tokio::time::timeout(HEARTBEAT_LIVENESS_TIMEOUT, recv.read_exact(&mut pong)) => res,
+            };
+            match read_res {
+                Ok(Ok(())) if pong[0] == HEARTBEAT_PONG_BYTE => {
+                    received_any_pong = true;
+                }
+                Ok(Ok(_)) => {
+                    received_any_pong = true;
+                }
+                Ok(Err(_)) => {
+                    // Legacy host (<=v0.0.8) drops unknown tag 0x06 without closing QUIC -> keep conn alive.
+                    if received_any_pong && conn.close_reason().is_none() {
+                        conn.close(1u32.into(), b"heartbeat stream closed");
+                    }
+                    break;
+                }
+                Err(_) => {
+                    conn.close(1u32.into(), b"heartbeat timeout");
+                    break;
+                }
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = conn.closed() => break,
+                _ = tokio::time::sleep(HEARTBEAT_PING_INTERVAL) => {}
+            }
+        }
+        let _ = send.finish();
+    })
+}
+
 pub async fn start_sidecar_channel(
     endpoint: Endpoint,
     host_addr: EndpointAddr,
@@ -388,6 +461,7 @@ pub async fn start_sidecar_channel(
         }
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let _hb_task = spawn_heartbeat_channel(conn.clone(), shutdown_rx.clone());
     let clipboard_tx = if enable_clipboard_sync {
         Some(spawn_clipboard_channel(
             conn.clone(),
@@ -483,6 +557,7 @@ pub async fn start_full_tunnel(
         None
     };
     let mut tasks = Vec::new();
+    tasks.push(spawn_heartbeat_channel(conn.clone(), shutdown_rx.clone()));
 
     for (port, listener) in bound_tcp {
         let conn_clone = conn.clone();

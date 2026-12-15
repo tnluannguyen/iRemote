@@ -5087,6 +5087,21 @@ mod win {
         0
     }
 
+    pub(crate) fn should_delete_snapshot_after_restore(
+        restored_ok: bool,
+        has_vdd_devnode: bool,
+    ) -> bool {
+        restored_ok || !has_vdd_devnode
+    }
+
+    pub(crate) fn should_skip_pnp_sync_cleanup(
+        engine_alive: bool,
+        has_snap: bool,
+        has_flag: bool,
+    ) -> bool {
+        engine_alive && (has_snap || has_flag)
+    }
+
     pub fn cmd_restore_display() -> i32 {
         let Some(_guard) = MutexGuard::lock() else {
             vdd_log("cmd_restore_display aborted: failed to acquire global mutex");
@@ -5095,10 +5110,13 @@ mod win {
         remove_stream_active_flag_and_wait();
         let snap_file = snapshot_path();
         if snap_file.exists() {
-            vdd_log("cmd_restore_display restoring physical displays from snapshot");
-            let (ok, expected_phys) = restore_physical_displays(&snap_file, !has_mttvdd_devnode());
+            let had_dev = has_mttvdd_devnode();
+            vdd_log(&format!(
+                "cmd_restore_display restoring physical displays from snapshot (had_dev={had_dev})"
+            ));
+            let (ok, expected_phys) = restore_physical_displays(&snap_file, !had_dev);
             wait_for_physical_displays_ready(expected_phys, Duration::from_millis(2500));
-            if ok {
+            if should_delete_snapshot_after_restore(ok, has_mttvdd_devnode()) {
                 let _ = std::fs::remove_file(&snap_file);
             }
         }
@@ -5162,11 +5180,12 @@ mod win {
         pre_warm_vdd_devnode_locked()
     }
 
-    /// Session-0 safe PnP devnode sync (called by the on-demand LocalSystem `iShineVddSync` service).
+    /// Session-0 safe PnP devnode sync (called by the auto-boot & on-demand LocalSystem `iShineVddSync` service).
     /// - When a fresh `vdd_prewarm.req` exists: attaches `Root\MttVDD` before Sunshine `/launch`
     ///   probes encoders on a headless host.
-    /// - Otherwise (idle sync): while no live stream snapshot/flag exists, ensures no stale
-    ///   `Root\MttVDD` devnode remains attached.
+    /// - Otherwise: ONLY skips cleanup when `ishine-host.exe` is actually alive AND a live stream
+    ///   snapshot/flag exists. On reboot/crash (`find_engine_pid().is_none()`), removes stale
+    ///   `stream_active.flag` and detaches orphaned `Root\MttVDD` BEFORE the Windows Lock Screen.
     pub fn cmd_pnp_sync() -> i32 {
         let Some(_guard) = MutexGuard::lock() else {
             vdd_log("cmd_pnp_sync aborted: failed to acquire global mutex");
@@ -5177,14 +5196,19 @@ mod win {
         }
         let snap_file = snapshot_path();
         let active_flag = stream_active_flag_path();
-        if snap_file.exists() || active_flag.exists() {
-            vdd_log("cmd_pnp_sync skipped (live stream snapshot/flag active)");
+        let engine_alive = find_engine_pid().is_some();
+        if should_skip_pnp_sync_cleanup(engine_alive, snap_file.exists(), active_flag.exists()) {
+            vdd_log("cmd_pnp_sync skipped (engine alive + live stream snapshot/flag active)");
             return 0;
+        }
+        if !engine_alive && active_flag.exists() {
+            let _ = std::fs::remove_file(&active_flag);
+            vdd_log("cmd_pnp_sync: cleared stale stream_active.flag (engine not running)");
         }
         if has_mttvdd_devnode() {
             let removed = remove_all_mttvdd_devnodes();
             vdd_log(&format!(
-                "cmd_pnp_sync: removed idle Root\\MttVDD removed={removed}"
+                "cmd_pnp_sync: removed idle/orphaned Root\\MttVDD removed={removed} (engine_alive={engine_alive})"
             ));
         } else {
             vdd_log("cmd_pnp_sync: no Root\\MttVDD present (clean)");
@@ -5441,6 +5465,13 @@ mod win {
                     (&sess_id as *const u32) as *const c_void,
                     std::mem::size_of::<u32>() as u32,
                 );
+
+                // Pre-launch safety net (Tầng 3): before spawning ishine-host.exe, no stream is live yet;
+                // detach any orphaned Root\MttVDD & stale stream_active.flag left over from crash/reboot.
+                if has_mttvdd_devnode() || stream_active_flag_path().exists() {
+                    vdd_log("iShineEngine pre-launch: cleaning orphaned MttVDD/flag before spawning engine");
+                    cleanup_vdd_session0_safe();
+                }
 
                 let mut desktop_w = wide("winsta0\\default");
                 let mut cmd_w = wide(&format!(
@@ -6003,5 +6034,23 @@ mod tests {
         let roundtrip: win::AudioFallbackState = serde_json::from_str(&json).unwrap();
         assert_eq!(roundtrip.prev_default_id.as_deref(), Some("{0.0.0.0}.{hdmi}"));
         assert_eq!(roundtrip.prev_default_name.as_deref(), Some("EP-HDMI-RX"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn reboot_pnp_sync_and_snapshot_cleanup_prevent_deadlock() {
+        // After reboot/crash (engine_alive == false), stale snapshot/flag MUST NOT block MttVDD removal.
+        assert!(!win::should_skip_pnp_sync_cleanup(false, true, true));
+        assert!(!win::should_skip_pnp_sync_cleanup(false, true, false));
+        assert!(!win::should_skip_pnp_sync_cleanup(false, false, true));
+        // While engine is alive and stream files exist, keep MttVDD untouched.
+        assert!(win::should_skip_pnp_sync_cleanup(true, true, false));
+        assert!(win::should_skip_pnp_sync_cleanup(true, false, true));
+        assert!(!win::should_skip_pnp_sync_cleanup(true, false, false));
+
+        // Once MttVDD is detached, always purge stale display_snapshot.bin even if old-boot LUID restore failed.
+        assert!(win::should_delete_snapshot_after_restore(false, false));
+        assert!(win::should_delete_snapshot_after_restore(true, true));
+        assert!(!win::should_delete_snapshot_after_restore(false, true));
     }
 }

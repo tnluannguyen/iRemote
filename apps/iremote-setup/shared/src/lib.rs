@@ -861,6 +861,7 @@ mod win {
         }
         let path_w = wide(&file_path.to_string_lossy());
         unsafe {
+            // 1. Fail-closed Authenticode verification (offline-safe, zero UI).
             let mut file_info = WinTrustFileInfo {
                 cb_struct: std::mem::size_of::<WinTrustFileInfo>() as u32,
                 pcwsz_file_path: path_w.as_ptr(),
@@ -895,6 +896,7 @@ mod win {
                 ));
             }
 
+            // 2. Extract embedded/detached PKCS#7 certificate store & signer info.
             let mut encoding = 0u32;
             let mut content_type = 0u32;
             let mut format_type = 0u32;
@@ -1638,8 +1640,9 @@ mod win {
 
         // 3. Trust verified SignPath signer in LocalMachine\TrustedPublisher, stage 64-bit MttVDD
         //    driver into Windows Driver Store (verifying pnputil exit code), and register the
-        //    zero-RAM on-demand LocalSystem PnP helper service `iShineVddSync` so non-elevated iShine.exe
-        //    can attach/detach Root\MttVDD cleanly when toggling "Always use virtual display" with zero UAC popup.
+        //    zero-RAM boot-time & on-demand LocalSystem PnP helper service `iShineVddSync` (`start= auto`,
+        //    oneshot -> immediately STOPPED) so orphaned Root\MttVDD is detached before Lock Screen on
+        //    reboot (E-HOST-04) and non-elevated iShine.exe can sync PnP with zero UAC popup.
         stage_mttvdd_driver(install_dir, &vdd_dir);
         let vdd_ctl = install_dir.join("engine").join("vdd-ctl.exe");
         if vdd_ctl.exists() {
@@ -1653,7 +1656,7 @@ mod win {
                         "binPath=",
                         &vdd_svc_bin,
                         "start=",
-                        "demand",
+                        "auto",
                         "DisplayName=",
                         "iShine Virtual Display Helper",
                     ],
@@ -1667,7 +1670,7 @@ mod win {
                         "binPath=",
                         &vdd_svc_bin,
                         "start=",
-                        "demand",
+                        "auto",
                         "DisplayName=",
                         "iShine Virtual Display Helper",
                     ],
@@ -1678,7 +1681,7 @@ mod win {
                 &[
                     "description",
                     "iShineVddSync",
-                    "On-demand PnP virtual display sync helper for iShine",
+                    "Boot-time & on-demand zero-RAM PnP virtual display sync helper for iShine",
                 ],
             );
             // Allow Authenticated Users to start/query iShineVddSync cleanly with zero UAC prompt.

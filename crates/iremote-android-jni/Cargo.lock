@@ -1300,7 +1300,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
 name = "iremote-android-jni"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "iremote-proto"
-version = "0.0.7"
+version = "0.0.9"
 dependencies = [
  "bytes",
  "hex",

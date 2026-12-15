@@ -9,7 +9,9 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $AndroidDir = Join-Path $RepoRoot "apps\iremote-android"
 $RustDir = Join-Path $RepoRoot "crates\iremote-android-jni"
 $JniLibsDir = Join-Path $AndroidDir "app\src\main\jniLibs"
-$DistDir = Join-Path (Split-Path -Parent $RepoRoot) "Output\iRemote"
+$ParentDir = Split-Path -Parent $RepoRoot
+$AntigravityRoot = if ((Split-Path -Leaf $ParentDir) -ieq "Project") { Split-Path -Parent $ParentDir } else { $ParentDir }
+$DistDir = Join-Path $AntigravityRoot "Output\iRemote"
 $GradleBuildKts = Get-Content -Raw (Join-Path $AndroidDir "app\build.gradle.kts")
 $verMatch = [regex]::Match($GradleBuildKts, 'versionName\s*=\s*"([^"]+)"')
 if (-not $verMatch.Success) { throw "Cannot parse versionName from app/build.gradle.kts" }

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "iShine",
-  "version": "0.0.8",
+  "version": "0.0.9",
   "identifier": "com.iremote.ishine",
   "build": {
     "beforeDevCommand": "npm.cmd run dev",
