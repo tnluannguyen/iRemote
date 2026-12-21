@@ -1367,6 +1367,7 @@ impl SunshineAdminClient {
         let mut resp = self
             .http
             .post(&url)
+            .timeout(Duration::from_secs(15))
             .basic_auth(&self.creds.username, Some(&self.creds.password))
             .send()
             .await
@@ -1379,6 +1380,7 @@ impl SunshineAdminClient {
             resp = self
                 .http
                 .post(&url)
+                .timeout(Duration::from_secs(15))
                 .basic_auth(&self.creds.username, Some(&self.creds.password))
                 .send()
                 .await

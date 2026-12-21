@@ -242,36 +242,86 @@ pub fn is_stream_active_blocking() -> bool {
 
 /// Wait up to `timeout_ms` for any running `vdd-ctl.exe` (`cmd_down` / `cmd_up` / `pnp-sync`)
 /// to release `Global\iShine_VddCtl_Mutex`. Returns immediately (<1 ms) when idle.
-#[cfg(target_os = "windows")]
-fn wait_for_vdd_ctl_idle_blocking(timeout_ms: u32) {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const WAIT_OBJECT_0: u32 = 0x0000_0000;
-    const WAIT_ABANDONED: u32 = 0x0000_0080;
+pub(crate) fn wait_for_vdd_ctl_idle_blocking(timeout_ms: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_OBJECT_0: u32 = 0x0000_0000;
+        const WAIT_ABANDONED: u32 = 0x0000_0080;
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenMutexW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> *mut c_void;
-        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
-        fn ReleaseMutex(h_mutex: *mut c_void) -> i32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenMutexW(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                lp_name: *const u16,
+            ) -> *mut c_void;
+            fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+            fn ReleaseMutex(h_mutex: *mut c_void) -> i32;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+
+        let name: Vec<u16> = std::ffi::OsStr::new(r"Global\iShine_VddCtl_Mutex")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let h = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
+            if h.is_null() {
+                return;
+            }
+            let rc = WaitForSingleObject(h, timeout_ms);
+            if rc == WAIT_OBJECT_0 || rc == WAIT_ABANDONED {
+                let _ = ReleaseMutex(h);
+            }
+            let _ = CloseHandle(h);
+        }
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = timeout_ms;
+    }
+}
 
-    let name: Vec<u16> = std::ffi::OsStr::new(r"Global\iShine_VddCtl_Mutex")
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let h = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
-        if h.is_null() {
-            return;
+/// Pure classifier deciding whether safety-net fallback `restore-display` is still needed
+/// after `close_app()` returned an error/timeout.
+pub(crate) fn should_run_fallback_restore(
+    sunshine_idle: Option<bool>,
+    has_snap: bool,
+    has_flag: bool,
+    has_usable_display: bool,
+) -> bool {
+    !(sunshine_idle == Some(true) && !has_snap && !has_flag && has_usable_display)
+}
+
+/// After waiting for any in-flight `vdd-ctl down` to release `Global\iShine_VddCtl_Mutex`,
+/// verify whether Sunshine/VDD already finished restoring displays cleanly before running
+/// the fallback `cleanup_idle_vdd_blocking()` + `vdd-ctl restore-display`.
+/// Returns `true` if fallback cleanup/restore executed, or `false` if already clean.
+pub(crate) fn fallback_restore_after_close_app_error_blocking() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let cfg_dir = sunshine::find_engine_dir().join("config");
+        let has_snap = cfg_dir.join("display_snapshot.bin").exists();
+        let has_flag = cfg_dir.join("stream_active.flag").exists();
+        let idle = if sunshine::is_sunshine_running() {
+            is_sunshine_session_idle_blocking()
+        } else {
+            None
+        };
+        let usable = has_usable_capture_display();
+        if !should_run_fallback_restore(idle, has_snap, has_flag, usable) {
+            return false;
         }
-        let rc = WaitForSingleObject(h, timeout_ms);
-        if rc == WAIT_OBJECT_0 || rc == WAIT_ABANDONED {
-            let _ = ReleaseMutex(h);
-        }
-        let _ = CloseHandle(h);
+        cleanup_idle_vdd_blocking();
+        run_vdd_ctl("restore-display");
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
     }
 }
 
@@ -939,5 +989,17 @@ mod tests {
         assert!(is_live_stream_state(true, None, true, false));
         assert!(is_live_stream_state(true, None, false, true));
         assert!(!is_live_stream_state(true, None, false, false));
+    }
+
+    #[test]
+    fn fallback_restore_skips_when_vdd_down_already_completed() {
+        // Sunshine idle, snapshot & flag gone, usable display present -> skip redundant restore-display.
+        assert!(!should_run_fallback_restore(Some(true), false, false, true));
+        // Still needs fallback if snapshot/flag remain, display missing, or Sunshine still busy/unreachable.
+        assert!(should_run_fallback_restore(Some(true), true, false, true));
+        assert!(should_run_fallback_restore(Some(true), false, true, true));
+        assert!(should_run_fallback_restore(Some(true), false, false, false));
+        assert!(should_run_fallback_restore(Some(false), false, false, true));
+        assert!(should_run_fallback_restore(None, false, false, true));
     }
 }

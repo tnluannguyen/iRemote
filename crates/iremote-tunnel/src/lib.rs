@@ -38,9 +38,9 @@ const MAX_RPC_FRAME_BYTES: usize = 512 * 1024;
 const DEFAULT_FALLBACK_DGRAM_MTU: usize = 1150;
 const QUIC_DGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
-const QUIC_MAX_IDLE_TIMEOUT_MS: u32 = 10_000;
+const QUIC_MAX_IDLE_TIMEOUT_MS: u32 = 25_000;
 const HEARTBEAT_PING_INTERVAL: Duration = Duration::from_secs(3);
-const HEARTBEAT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
+const HEARTBEAT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Windows raises WSAECONNRESET (10054) on UDP sockets whenever the local peer (Sunshine/Moonlight)
 /// closes a session and ICMP Port Unreachable bounces back. Never abort the UDP forwarder loop on it.
@@ -444,16 +444,25 @@ pub async fn run_host_server(
                                                 }
                                                 Err(err) => {
                                                     warn!(
-                                                        "safety net close_app failed (gen={ended_gen}): {err:#} -> falling back to safe VDD cleanup/display restore"
+                                                        "safety net close_app failed (gen={ended_gen}): {err:#} -> waiting for in-flight vdd-ctl before fallback check"
                                                     );
+                                                    let _ = tokio::task::spawn_blocking(|| {
+                                                        vdd::wait_for_vdd_ctl_idle_blocking(8000);
+                                                    })
+                                                    .await;
                                                     if active_c.load(Ordering::Acquire) == 0
                                                         && gen_c.load(Ordering::Acquire) == ended_gen
                                                     {
-                                                        let _ = tokio::task::spawn_blocking(|| {
-                                                            vdd::cleanup_idle_vdd_blocking();
-                                                            vdd::run_vdd_ctl("restore-display");
-                                                        })
-                                                        .await;
+                                                        let ran = tokio::task::spawn_blocking(
+                                                            vdd::fallback_restore_after_close_app_error_blocking,
+                                                        )
+                                                        .await
+                                                        .unwrap_or(false);
+                                                        if !ran {
+                                                            info!(
+                                                                "safety net skipped redundant restore-display (gen={ended_gen}): vdd-ctl down already restored displays"
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1258,7 +1267,7 @@ pub async fn start_client_tunnel(
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let mut tasks = Vec::new();
 
-    // 2b. Bidirectional peer-liveness heartbeat over QUIC stream 0x06 (detects dead peers in <=10s).
+    // 2b. Bidirectional peer-liveness heartbeat over QUIC stream 0x06 (detects dead peers in <=20s).
     {
         let hb_conn = conn.clone();
         let hb_shutdown = shutdown_rx.clone();

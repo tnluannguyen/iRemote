@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "iShine"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "anyhow",
  "iremote-proto",
@@ -2283,7 +2283,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
 name = "iremote-proto"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "bytes",
  "hex",
@@ -2296,7 +2296,7 @@ dependencies = [
 
 [[package]]
 name = "iremote-tunnel"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "anyhow",
  "arboard",

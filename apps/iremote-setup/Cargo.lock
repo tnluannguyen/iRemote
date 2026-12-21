@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "iremote-setup"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "iremote-setup-shared",
  "tauri-winres",
@@ -102,21 +102,21 @@ dependencies = [
 
 [[package]]
 name = "iremote-setup-shared"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "flate2",
 ]
 
 [[package]]
 name = "irpk-packer"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "iremote-setup-shared",
 ]
 
 [[package]]
 name = "ishine-setup"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "iremote-setup-shared",
  "tauri-winres",

@@ -2,7 +2,7 @@
 
 [package]
 name = "iRemote"
-version = "0.0.9"
+version = "0.0.10"
 edition = "2021"
 description = "iRemote — Native Low-Latency Remote Desktop Client"
 

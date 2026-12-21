@@ -25,9 +25,9 @@ const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 const DEFAULT_FALLBACK_DGRAM_MTU: usize = 1150;
 const QUIC_DGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
-const QUIC_MAX_IDLE_TIMEOUT_MS: u32 = 10_000;
+const QUIC_MAX_IDLE_TIMEOUT_MS: u32 = 25_000;
 const HEARTBEAT_PING_INTERVAL: Duration = Duration::from_secs(3);
-const HEARTBEAT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
+const HEARTBEAT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub type ClipboardRxCallback = Arc<dyn Fn(String) + Send + Sync>;
 

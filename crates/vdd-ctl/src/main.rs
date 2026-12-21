@@ -1019,12 +1019,24 @@ mod win {
         fn PostQuitMessage(n_exit_code: i32);
         fn GetCursorPos(lp_point: *mut Point) -> i32;
         fn SetCursorPos(x: i32, y: i32) -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
         fn SystemParametersInfoW(
             ui_action: u32,
             ui_param: u32,
             pv_param: *mut c_void,
             f_win_ini: u32,
         ) -> i32;
+    }
+
+    const SM_CMONITORS: i32 = 80;
+
+    fn active_monitor_count_fast() -> usize {
+        let count = unsafe { GetSystemMetrics(SM_CMONITORS) };
+        if count > 0 {
+            count as usize
+        } else {
+            1
+        }
     }
 
     fn restore_system_cursors() {
@@ -3921,9 +3933,7 @@ mod win {
         let stream_work: RectBox = stream_mi.rc_work.into();
         let (work_dx, work_dy) = primary_work_offset();
 
-        let active_monitors = query_display_config(QDC_ONLY_ACTIVE_PATHS)
-            .map(|(p, _)| p.len())
-            .unwrap_or(1);
+        let active_monitors = active_monitor_count_fast();
 
         let mut moved_visible = 0u32;
         let mut moved_minimized = 0u32;
@@ -4333,9 +4343,43 @@ mod win {
         c.spawn().ok()
     }
 
+    static GUARD_STREAM_FLAG_ALIVE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static GUARD_ACTIVE_MONITORS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(1);
+    static GUARD_BLANK_PHYSICAL: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    pub(crate) fn should_skip_guard_event(
+        event: u32,
+        active_monitors: usize,
+        blank_physical: bool,
+    ) -> bool {
+        event == EVENT_OBJECT_SHOW && active_monitors <= 1 && blank_physical
+    }
+
+    pub(crate) fn should_poll_engine_pid(
+        has_sunshine_handle: bool,
+        reload_active: bool,
+        in_reload: bool,
+        handle_just_signaled: bool,
+        elapsed_since_poll_ms: u64,
+    ) -> bool {
+        if reload_active {
+            return false;
+        }
+        if handle_just_signaled {
+            return true;
+        }
+        if has_sunshine_handle && !in_reload {
+            return false;
+        }
+        elapsed_since_poll_ms >= 1000
+    }
+
     unsafe extern "system" fn guard_win_event_proc(
         _h_hook: *mut c_void,
-        _event: u32,
+        event: u32,
         hwnd: *mut c_void,
         id_object: i32,
         id_child: i32,
@@ -4345,13 +4389,27 @@ mod win {
         if id_object != OBJID_WINDOW || id_child != 0 || hwnd.is_null() {
             return;
         }
-        if !stream_active_flag_path().exists() {
+        if !GUARD_STREAM_FLAG_ALIVE.load(std::sync::atomic::Ordering::Relaxed) {
             PostQuitMessage(0);
+            return;
+        }
+        let active_monitors = GUARD_ACTIVE_MONITORS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(1);
+        if should_skip_guard_event(
+            event,
+            active_monitors,
+            GUARD_BLANK_PHYSICAL.load(std::sync::atomic::Ordering::Relaxed),
+        ) {
             return;
         }
         let lbtn_down = (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0;
         let rbtn_down = (GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000) != 0;
         if lbtn_down || rbtn_down {
+            return;
+        }
+        // Filter non-app windows (tooltips, popups, IME, overlays) BEFORE monitor/rect lookups.
+        if !is_candidate_app_window(hwnd) {
             return;
         }
         let Some((stream_hmon, stream_mi)) = resolve_stream_monitor_info() else {
@@ -4360,9 +4418,6 @@ mod win {
         let stream_mon: RectBox = stream_mi.rc_monitor.into();
         let stream_work: RectBox = stream_mi.rc_work.into();
         let (work_dx, work_dy) = primary_work_offset();
-        let active_monitors = query_display_config(QDC_ONLY_ACTIVE_PATHS)
-            .map(|(p, _)| p.len())
-            .unwrap_or(1);
         let empty_pre = std::collections::HashMap::new();
         if let Some((rec, _)) = confine_window_to_stream_monitor(
             hwnd,
@@ -4384,7 +4439,8 @@ mod win {
     /// `ishine-host.exe` exits.
     pub fn cmd_guard_stream() -> i32 {
         enable_per_monitor_v2_dpi();
-        if !stream_active_flag_path().exists() || !load_policy().auto_gather_windows {
+        let policy = load_policy();
+        if !stream_active_flag_path().exists() || !policy.auto_gather_windows {
             return 0;
         }
         unsafe {
@@ -4397,6 +4453,19 @@ mod win {
                 CloseHandle(h_mutex);
                 return 0;
             }
+
+            GUARD_STREAM_FLAG_ALIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+            GUARD_BLANK_PHYSICAL.store(
+                policy.blank_physical_displays,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            GUARD_ACTIVE_MONITORS.store(
+                active_monitor_count_fast(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let mut h_sunshine: *mut c_void = find_engine_pid()
+                .map(|pid| OpenProcess(SYNCHRONIZE, 0, pid))
+                .unwrap_or(null_mut());
 
             let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
             let events = [
@@ -4415,8 +4484,10 @@ mod win {
             }
             let timer_id = SetTimer(null_mut(), 1, 250, null_mut());
             vdd_log(&format!(
-                "cmd_guard_stream started hooks={} timer_id={timer_id}",
-                hooks.len()
+                "cmd_guard_stream started hooks={} timer_id={timer_id} active_monitors={} blank_physical={}",
+                hooks.len(),
+                GUARD_ACTIVE_MONITORS.load(std::sync::atomic::Ordering::Relaxed),
+                policy.blank_physical_displays
             ));
 
             let empty_pre = std::collections::HashMap::new();
@@ -4426,19 +4497,43 @@ mod win {
                 if msg.message == WM_TIMER {
                     ticks = ticks.wrapping_add(1);
                     if !stream_active_flag_path().exists() {
+                        GUARD_STREAM_FLAG_ALIVE
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
                         PostQuitMessage(0);
                         continue;
                     }
+                    let active_monitors = active_monitor_count_fast();
+                    GUARD_ACTIVE_MONITORS
+                        .store(active_monitors, std::sync::atomic::Ordering::Relaxed);
                     // Every ~2 seconds verify ishine-host.exe is still alive (auto-clean on crash).
-                    if ticks.is_multiple_of(8) && find_engine_pid().is_none() {
-                        vdd_log("cmd_guard_stream: ishine-host.exe exited -> cleaning flag & stopping");
-                        let _ = std::fs::remove_file(stream_active_flag_path());
-                        PostQuitMessage(0);
-                        continue;
+                    if ticks.is_multiple_of(8) {
+                        let engine_dead = if !h_sunshine.is_null() {
+                            if WaitForSingleObject(h_sunshine, 0) == WAIT_OBJECT_0 {
+                                CloseHandle(h_sunshine);
+                                h_sunshine = null_mut();
+                                find_engine_pid().is_none()
+                            } else {
+                                false
+                            }
+                        } else if let Some(pid) = find_engine_pid() {
+                            h_sunshine = OpenProcess(SYNCHRONIZE, 0, pid);
+                            false
+                        } else {
+                            true
+                        };
+                        if engine_dead {
+                            vdd_log("cmd_guard_stream: ishine-host.exe exited -> cleaning flag & stopping");
+                            let _ = std::fs::remove_file(stream_active_flag_path());
+                            GUARD_STREAM_FLAG_ALIVE
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                            PostQuitMessage(0);
+                            continue;
+                        }
                     }
                     let lbtn_down = (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0;
                     let rbtn_down = (GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000) != 0;
-                    if !lbtn_down && !rbtn_down && ticks.is_multiple_of(3) {
+                    let sweep_mod = if active_monitors > 1 { 4 } else { 20 };
+                    if !lbtn_down && !rbtn_down && ticks.is_multiple_of(sweep_mod) {
                         gather_windows_to_stream_monitor(&empty_pre, false, false);
                     }
                 }
@@ -4446,6 +4541,10 @@ mod win {
                 let _ = DispatchMessageW(&msg);
             }
 
+            GUARD_STREAM_FLAG_ALIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+            if !h_sunshine.is_null() {
+                CloseHandle(h_sunshine);
+            }
             if timer_id != 0 {
                 let _ = KillTimer(null_mut(), timer_id);
             }
@@ -4496,8 +4595,12 @@ mod win {
             vdd_log(&format!("cmd_watch_host started ishine_pid={ishine_pid}"));
             let mut seen_sunshine_pid: Option<u32> = None;
             let mut h_sunshine: *mut c_void = null_mut();
+            let mut sunshine_handle_signaled = false;
+            let mut last_pid_poll: Option<Instant> = None;
             let mut reload_grace_until: Option<Instant> = None;
             let mut guard_child: Option<std::process::Child> = None;
+            let mut cached_policy_mtime: Option<std::time::SystemTime> = None;
+            let mut cached_auto_gather = false;
 
             loop {
                 // Reap finished stream-guard child and launch `guard-stream` OUTSIDE Sunshine's
@@ -4507,17 +4610,24 @@ mod win {
                         guard_child = None;
                     }
                 }
-                if guard_child.is_none()
-                    && stream_active_flag_path().exists()
-                    && load_policy().auto_gather_windows
-                {
-                    guard_child = spawn_stream_guard_child();
+                if guard_child.is_none() && stream_active_flag_path().exists() {
+                    let pol_mtime = std::fs::metadata(policy_path())
+                        .and_then(|m| m.modified())
+                        .ok();
+                    if cached_policy_mtime.is_none() || pol_mtime != cached_policy_mtime {
+                        cached_auto_gather = load_policy().auto_gather_windows;
+                        cached_policy_mtime = pol_mtime;
+                    }
+                    if cached_auto_gather {
+                        guard_child = spawn_stream_guard_child();
+                    }
                 }
 
                 let reload_active = is_reload_marker_fresh(25);
                 if reload_active {
                     reload_grace_until = Some(Instant::now() + Duration::from_secs(3));
                     seen_sunshine_pid = None;
+                    sunshine_handle_signaled = false;
                     if !h_sunshine.is_null() {
                         CloseHandle(h_sunshine);
                         h_sunshine = null_mut();
@@ -4525,56 +4635,91 @@ mod win {
                 }
                 let in_reload = reload_active
                     || reload_grace_until.is_some_and(|until| Instant::now() < until);
-                let cur_sun_pid = find_engine_pid();
 
-                if in_reload {
-                    if !reload_active {
-                        if let Some(pid) = cur_sun_pid {
-                            seen_sunshine_pid = Some(pid);
-                            if h_sunshine.is_null() {
-                                h_sunshine = OpenProcess(SYNCHRONIZE, 0, pid);
-                            }
+                // If our kernel handle to `ishine-host.exe` signaled outside a reload window,
+                // handle termination immediately without waiting for another Toolhelp32 scan.
+                if sunshine_handle_signaled && !in_reload {
+                    sunshine_handle_signaled = false;
+                    if let Some(old_pid) = seen_sunshine_pid {
+                        if !is_reload_marker_fresh(25) {
+                            vdd_log(&format!(
+                                "cmd_watch_host: ishine-host.exe pid={old_pid} terminated (kernel handle signaled) -> stopping iShineEngine & recovering"
+                            ));
+                            stop_ishine_engine_service();
+                            let _ = cmd_recover();
+                            break;
+                        } else {
+                            reload_grace_until = Some(Instant::now() + Duration::from_secs(3));
+                            seen_sunshine_pid = None;
                         }
                     }
-                } else {
-                    match (seen_sunshine_pid, cur_sun_pid) {
-                        (None, Some(pid)) => {
-                            seen_sunshine_pid = Some(pid);
-                            if h_sunshine.is_null() {
-                                h_sunshine = OpenProcess(SYNCHRONIZE, 0, pid);
-                            }
-                        }
-                        (Some(old_pid), None) => {
-                            if !is_reload_marker_fresh(25) {
-                                vdd_log(&format!(
-                                    "cmd_watch_host: ishine-host.exe pid={old_pid} terminated -> stopping iShineEngine & recovering"
-                                ));
-                                stop_ishine_engine_service();
-                                let _ = cmd_recover();
-                                break;
-                            } else {
-                                reload_grace_until = Some(Instant::now() + Duration::from_secs(3));
-                                seen_sunshine_pid = None;
-                            }
-                        }
-                        (Some(old_pid), Some(new_pid)) if new_pid != old_pid => {
-                            if !is_reload_marker_fresh(25) {
-                                vdd_log(&format!(
-                                    "cmd_watch_host: ishine-host.exe respawn detected ({old_pid} -> {new_pid}) -> stopping iShineEngine & recovering"
-                                ));
-                                stop_ishine_engine_service();
-                                let _ = cmd_recover();
-                                break;
-                            } else {
-                                reload_grace_until = Some(Instant::now() + Duration::from_secs(3));
-                                seen_sunshine_pid = Some(new_pid);
-                                if !h_sunshine.is_null() {
-                                    CloseHandle(h_sunshine);
+                }
+
+                let elapsed_ms = last_pid_poll
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(u64::MAX);
+                if should_poll_engine_pid(
+                    !h_sunshine.is_null(),
+                    reload_active,
+                    in_reload,
+                    sunshine_handle_signaled,
+                    elapsed_ms,
+                ) {
+                    sunshine_handle_signaled = false;
+                    last_pid_poll = Some(Instant::now());
+                    let cur_sun_pid = find_engine_pid();
+
+                    if in_reload {
+                        if !reload_active {
+                            if let Some(pid) = cur_sun_pid {
+                                seen_sunshine_pid = Some(pid);
+                                if h_sunshine.is_null() {
+                                    h_sunshine = OpenProcess(SYNCHRONIZE, 0, pid);
                                 }
-                                h_sunshine = OpenProcess(SYNCHRONIZE, 0, new_pid);
                             }
                         }
-                        _ => {}
+                    } else {
+                        match (seen_sunshine_pid, cur_sun_pid) {
+                            (None, Some(pid)) => {
+                                seen_sunshine_pid = Some(pid);
+                                if h_sunshine.is_null() {
+                                    h_sunshine = OpenProcess(SYNCHRONIZE, 0, pid);
+                                }
+                            }
+                            (Some(old_pid), None) => {
+                                if !is_reload_marker_fresh(25) {
+                                    vdd_log(&format!(
+                                        "cmd_watch_host: ishine-host.exe pid={old_pid} terminated -> stopping iShineEngine & recovering"
+                                    ));
+                                    stop_ishine_engine_service();
+                                    let _ = cmd_recover();
+                                    break;
+                                } else {
+                                    reload_grace_until =
+                                        Some(Instant::now() + Duration::from_secs(3));
+                                    seen_sunshine_pid = None;
+                                }
+                            }
+                            (Some(old_pid), Some(new_pid)) if new_pid != old_pid => {
+                                if !is_reload_marker_fresh(25) {
+                                    vdd_log(&format!(
+                                        "cmd_watch_host: ishine-host.exe respawn detected ({old_pid} -> {new_pid}) -> stopping iShineEngine & recovering"
+                                    ));
+                                    stop_ishine_engine_service();
+                                    let _ = cmd_recover();
+                                    break;
+                                } else {
+                                    reload_grace_until =
+                                        Some(Instant::now() + Duration::from_secs(3));
+                                    seen_sunshine_pid = Some(new_pid);
+                                    if !h_sunshine.is_null() {
+                                        CloseHandle(h_sunshine);
+                                    }
+                                    h_sunshine = OpenProcess(SYNCHRONIZE, 0, new_pid);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
 
@@ -4591,6 +4736,7 @@ mod win {
                     } else if rc == WAIT_OBJECT_0 + 1 {
                         CloseHandle(h_sunshine);
                         h_sunshine = null_mut();
+                        sunshine_handle_signaled = true;
                     }
                 } else {
                     let rc = WaitForSingleObject(h_ishine, 250);
@@ -6052,5 +6198,25 @@ mod tests {
         assert!(win::should_delete_snapshot_after_restore(false, false));
         assert!(win::should_delete_snapshot_after_restore(true, true));
         assert!(!win::should_delete_snapshot_after_restore(false, true));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn watch_host_and_guard_stream_avoid_hot_polling_loops() {
+        // When kernel handle h_sunshine is held outside reload, NEVER poll Toolhelp32Snapshot.
+        assert!(!win::should_poll_engine_pid(true, false, false, false, 5_000));
+        // During active reload lock, skip Toolhelp32Snapshot completely.
+        assert!(!win::should_poll_engine_pid(false, true, true, false, 5_000));
+        // Right after h_sunshine signaled, allow immediate check.
+        assert!(win::should_poll_engine_pid(false, false, false, true, 0));
+        // Without a kernel handle, throttle fallback scan to >=1000ms.
+        assert!(!win::should_poll_engine_pid(false, false, false, false, 250));
+        assert!(win::should_poll_engine_pid(false, false, false, false, 1000));
+
+        // Guard stream skips noisy EVENT_OBJECT_SHOW when blank_physical=true leaves <=1 monitor.
+        assert!(win::should_skip_guard_event(0x8002, 1, true));
+        assert!(!win::should_skip_guard_event(0x8002, 2, true));
+        assert!(!win::should_skip_guard_event(0x8002, 1, false));
+        assert!(!win::should_skip_guard_event(0x0003, 1, true));
     }
 }

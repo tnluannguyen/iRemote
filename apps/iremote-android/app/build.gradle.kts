@@ -22,8 +22,8 @@ android {
         applicationId = "com.iremote.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 700
-        versionName = "0.0.7"
+        versionCode = 800
+        versionName = "0.0.8"
 
         // Single Universal Fat APK bundling ALL major Android CPU ABIs (64-bit ARM, 32-bit ARM, x86_64)
         ndk {
