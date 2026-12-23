@@ -2,7 +2,7 @@
 
 [package]
 name = "iShine"
-version = "0.0.10"
+version = "0.0.11"
 edition = "2021"
 description = "iShine — Self-Hosted Low-Latency Remote Desktop Host"
 

@@ -1661,7 +1661,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
 name = "iremote-core"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "cc",
@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "iremote-proto"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "bytes",
  "hex",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "iremote-tunnel"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4240,7 +4240,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vdd-ctl"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "serde",
  "serde_json",

@@ -797,6 +797,13 @@ mod win {
         data4: [0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18],
     };
 
+    const GUID_DEVCLASS_MONITOR: Guid = Guid {
+        data1: 0x4d36e96e,
+        data2: 0xe325,
+        data3: 0x11ce,
+        data4: [0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18],
+    };
+
     #[repr(C)]
     #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
     pub(crate) struct Luid {
@@ -1848,10 +1855,6 @@ mod win {
             dev_info_set: *mut c_void,
             dev_info_data: *mut SpDevInfoData,
         ) -> i32;
-        fn SetupDiRemoveDevice(
-            dev_info_set: *mut c_void,
-            dev_info_data: *mut SpDevInfoData,
-        ) -> i32;
         fn SetupDiGetDeviceInstanceIdW(
             dev_info_set: *mut c_void,
             dev_info_data: *mut SpDevInfoData,
@@ -2561,11 +2564,57 @@ mod win {
         }
     }
 
-    fn remove_all_mttvdd_devnodes() -> usize {
+    pub(crate) fn is_mttvdd_display_devnode(inst_id: &str, hwid: &str) -> bool {
+        let inst = inst_id.to_ascii_lowercase();
+        let hw = hwid.to_ascii_lowercase();
+        inst.contains("mttvdd") || hw.contains("mttvdd")
+    }
+
+    pub(crate) fn is_mttvdd_monitor_devnode(inst_id: &str, hwid: &str) -> bool {
+        let inst = inst_id.to_ascii_lowercase();
+        let hw = hwid.to_ascii_lowercase();
+        inst.starts_with(r"display\mtt1337\")
+            || inst.starts_with(r"display\lnx0000\")
+            || hw.contains(r"monitor\mtt1337")
+            || hw.contains(r"monitor\lnx0000")
+            || inst.contains("mttvdd")
+            || hw.contains("mttvdd")
+    }
+
+    type DiUninstallDeviceFn = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut SpDevInfoData,
+        u32,
+        *mut i32,
+    ) -> i32;
+
+    /// Uninstall all matching devnodes (present AND non-present/ghost) in `class_guid`.
+    /// Uses Microsoft's official `DiUninstallDevice` (`newdev.dll`, Win7/8+) which removes both the
+    /// target devnode and its present/non-present child devnodes, falling back to
+    /// `SetupDiCallClassInstaller(DIF_REMOVE)` and finally `pnputil.exe /remove-device`.
+    fn remove_matching_class_devnodes<F>(class_guid: &Guid, matcher: F) -> usize
+    where
+        F: Fn(&str, &str) -> bool,
+    {
         let mut removed = 0usize;
         let mut instance_ids: Vec<String> = Vec::new();
         unsafe {
-            let hdev = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, null(), null_mut(), DIGCF_PRESENT);
+            let newdev = wide("newdev.dll");
+            let hmod = LoadLibraryW(newdev.as_ptr());
+            let di_uninstall: Option<DiUninstallDeviceFn> = if !hmod.is_null() {
+                let ptr = GetProcAddress(hmod, c"DiUninstallDevice".as_ptr().cast());
+                if !ptr.is_null() {
+                    Some(std::mem::transmute(ptr))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            // Pass flags = 0 (omit DIGCF_PRESENT) so disconnected/phantom devnodes are also purged.
+            let hdev = SetupDiGetClassDevsW(class_guid, null(), null_mut(), 0);
             if !hdev.is_null() && hdev as isize != -1 {
                 let mut idx = 0u32;
                 loop {
@@ -2595,8 +2644,8 @@ mod win {
                         String::new()
                     };
 
-                    let mut matched = inst_id.to_ascii_lowercase().contains("mttvdd");
-                    if !matched {
+                    let mut hwid = String::new();
+                    if !matcher(&inst_id, "") {
                         let mut buf = vec![0u8; 512];
                         let mut req = 0u32;
                         let mut reg_ty = 0u32;
@@ -2613,17 +2662,17 @@ mod win {
                             let u16s: Vec<u16> = (0..buf.len() / 2)
                                 .map(|i| u16::from_le_bytes([buf[2 * i], buf[2 * i + 1]]))
                                 .collect();
-                            let text = String::from_utf16_lossy(&u16s).to_ascii_lowercase();
-                            if text.contains("mttvdd") {
-                                matched = true;
-                            }
+                            hwid = String::from_utf16_lossy(&u16s);
                         }
                     }
 
-                    if matched {
-                        if SetupDiRemoveDevice(hdev, &mut dev) != 0
-                            || SetupDiCallClassInstaller(DIF_REMOVE, hdev, &mut dev) != 0
-                        {
+                    if matcher(&inst_id, &hwid) {
+                        let mut need_reboot = 0i32;
+                        let ok = di_uninstall
+                            .map(|f| f(null_mut(), hdev, &mut dev, 0, &mut need_reboot) != 0)
+                            .unwrap_or(false)
+                            || SetupDiCallClassInstaller(DIF_REMOVE, hdev, &mut dev) != 0;
+                        if ok {
                             removed += 1;
                         } else if !inst_id.is_empty() {
                             instance_ids.push(inst_id);
@@ -2632,9 +2681,12 @@ mod win {
                 }
                 SetupDiDestroyDeviceInfoList(hdev);
             }
+            if !hmod.is_null() {
+                FreeLibrary(hmod);
+            }
         }
 
-        // Fallback PnP removal via pnputil ONLY for devnodes that SetupDi failed to remove.
+        // Fallback PnP removal via pnputil ONLY for devnodes that DiUninstallDevice/DIF_REMOVE failed to remove.
         for inst in instance_ids {
             if let Ok(out) = silent_cmd("pnputil.exe")
                 .args(["/remove-device", &inst])
@@ -2645,6 +2697,27 @@ mod win {
                 }
             }
         }
+        removed
+    }
+
+    /// Purge all phantom/ghost child monitor devnodes (`DISPLAY\MTT1337\*`, `DISPLAY\LNX0000\*`)
+    /// only when no live `Root\MttVDD` display adapter is attached.
+    fn remove_mttvdd_ghost_monitors() -> usize {
+        if has_mttvdd_devnode() {
+            return 0;
+        }
+        let purged = remove_matching_class_devnodes(&GUID_DEVCLASS_MONITOR, is_mttvdd_monitor_devnode);
+        if purged > 0 {
+            vdd_log(&format!(
+                "remove_mttvdd_ghost_monitors: purged phantom MttVDD monitor devnodes count={purged}"
+            ));
+        }
+        purged
+    }
+
+    fn remove_all_mttvdd_devnodes() -> usize {
+        let removed = remove_matching_class_devnodes(&GUID_DEVCLASS_DISPLAY, is_mttvdd_display_devnode);
+        let _ = remove_mttvdd_ghost_monitors();
         removed
     }
 
@@ -2747,11 +2820,12 @@ mod win {
                 // Already attached with a bound driver (e.g. via pre-warm on aligned GPU) -> skip redundant reinstall.
                 return true;
             }
-            if has_mttvdd_devnode() {
-                // E-INST-03: Clean up any driverless orphan ROOT\MTTVDD\0000 devnode left by an earlier failed install.
-                let removed = remove_all_mttvdd_devnodes();
+            // E-INST-03 / E-HOST-06: Clean up any driverless orphan or non-present/ghost ROOT\MTTVDD\*
+            // and DISPLAY\MTT1337\* devnodes BEFORE creating a fresh devnode so instance IDs never proliferate.
+            let removed = remove_all_mttvdd_devnodes();
+            if removed > 0 {
                 vdd_log(&format!(
-                    "create_mttvdd_devnode: cleaned driverless orphan MttVDD devnode removed={removed}"
+                    "create_mttvdd_devnode: cleaned orphan/ghost MttVDD devnodes removed={removed}"
                 ));
             }
 
@@ -5079,6 +5153,9 @@ mod win {
         restore_window_positions();
         rescue_offscreen_windows();
         restore_system_cursors();
+        // Final post-teardown sweep: catch any delayed non-present DISPLAY\MTT1337\* child monitor
+        // node that Windows PnP finalized while physical displays/audio were restoring.
+        let _ = remove_mttvdd_ghost_monitors();
         vdd_log(&format!(
             "cmd_down completed force={force_remove} had_snap={had_snap} had_dev={had_dev} restored_ok={restored_ok} removed={removed}"
         ));
@@ -5351,8 +5428,9 @@ mod win {
             let _ = std::fs::remove_file(&active_flag);
             vdd_log("cmd_pnp_sync: cleared stale stream_active.flag (engine not running)");
         }
-        if has_mttvdd_devnode() {
-            let removed = remove_all_mttvdd_devnodes();
+        let had_present = has_mttvdd_devnode();
+        let removed = remove_all_mttvdd_devnodes();
+        if had_present || removed > 0 {
             vdd_log(&format!(
                 "cmd_pnp_sync: removed idle/orphaned Root\\MttVDD removed={removed} (engine_alive={engine_alive})"
             ));
@@ -6218,5 +6296,46 @@ mod tests {
         assert!(!win::should_skip_guard_event(0x8002, 2, true));
         assert!(!win::should_skip_guard_event(0x8002, 1, false));
         assert!(!win::should_skip_guard_event(0x0003, 1, true));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ghost_mttvdd_devnode_matchers_are_strict_and_never_touch_real_hardware() {
+        assert!(win::is_mttvdd_display_devnode(r"ROOT\MTTVDD\0000", ""));
+        assert!(win::is_mttvdd_display_devnode(r"ROOT\DISPLAY\0001", r"Root\MttVDD"));
+        assert!(!win::is_mttvdd_display_devnode(
+            r"ROOT\DISPLAY\0000",
+            "usbmmidd",
+        ));
+        assert!(!win::is_mttvdd_display_devnode(
+            r"PCI\VEN_10DE&DEV_2482\4&22F77229&0&0008",
+            r"PCI\VEN_10DE&DEV_2482",
+        ));
+
+        assert!(win::is_mttvdd_monitor_devnode(
+            r"DISPLAY\MTT1337\1&23323A80&FA&UID256",
+            "",
+        ));
+        assert!(win::is_mttvdd_monitor_devnode(
+            r"DISPLAY\LNX0000\1&23323A80&0&UID256",
+            "",
+        ));
+        assert!(win::is_mttvdd_monitor_devnode(
+            r"DISPLAY\UNKNOWN\0",
+            r"MONITOR\MTT1337",
+        ));
+        // Physical monitors and third-party virtual displays must NEVER be matched.
+        assert!(!win::is_mttvdd_monitor_devnode(
+            r"DISPLAY\GSM5C97\5&101F60F4&1&UID4357",
+            r"MONITOR\GSM5C97",
+        ));
+        assert!(!win::is_mttvdd_monitor_devnode(
+            r"DISPLAY\EXP0901\5&101F60F4&1&UID4352",
+            r"MONITOR\EXP0901",
+        ));
+        assert!(!win::is_mttvdd_monitor_devnode(
+            r"DISPLAY\DEFAULT_MONITOR\1&28A6823A&3&UID256",
+            r"MONITOR\DEFAULT_MONITOR",
+        ));
     }
 }
